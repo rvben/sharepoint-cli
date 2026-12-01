@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.1.3](https://github.com/rvben/sharepoint-cli/compare/v0.1.2...v0.1.3) - 2026-12-01
+
+### Added
+
+- **schema**: list environment variables in schema and auth login help ([bb697fa](https://github.com/rvben/sharepoint-cli/commit/bb697fae630e7c469097531ee45f120f3463a105))
+
+### Fixed
+
+- **auth**: refuse a browser profile held by a running browser before launching ([2a83838](https://github.com/rvben/sharepoint-cli/commit/2a838385ceba3462f240437539a94fcd8261c867))
+
 ## [0.1.2](https://github.com/rvben/sharepoint-cli/compare/v0.1.1...v0.1.2) - 2026-12-01
 
 ### Added
