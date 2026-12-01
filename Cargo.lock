@@ -1732,6 +1732,7 @@ dependencies = [
  "futures-util",
  "httpdate",
  "jsonschema",
+ "libc",
  "predicates",
  "reqwest",
  "serde",

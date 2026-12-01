@@ -28,6 +28,7 @@ pub const ENV_SHAREPOINT_HOST: &str = "SHAREPOINT_HOST";
 pub const ENV_REST_ENDPOINT: &str = "SHAREPOINT_REST_ENDPOINT";
 pub const ENV_COOKIE: &str = "SHAREPOINT_COOKIE";
 pub const ENV_BROWSER: &str = "SHAREPOINT_BROWSER";
+pub const ENV_BROWSER_PROFILE: &str = "SHAREPOINT_BROWSER_PROFILE";
 
 pub const DEFAULT_PROFILE: &str = "default";
 pub const DEFAULT_GRAPH_ENDPOINT: &str = "https://graph.microsoft.com/v1.0";
@@ -97,6 +98,9 @@ pub struct RestConfig {
     pub cookie_override: Option<String>,
     /// Browser executable for `auth login`.
     pub browser: Option<String>,
+    /// Browser profile directory kept between `auth login` runs; a fresh
+    /// throwaway profile is used when unset.
+    pub browser_profile: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for RestConfig {
@@ -109,6 +113,7 @@ impl std::fmt::Debug for RestConfig {
                 &self.cookie_override.as_ref().map(|_| "<redacted>"),
             )
             .field("browser", &self.browser)
+            .field("browser_profile", &self.browser_profile)
             .finish()
     }
 }
@@ -170,6 +175,15 @@ pub fn session_store_path() -> Result<PathBuf> {
         .or_else(dirs::cache_dir)
         .ok_or_else(|| CliError::Other("could not determine cache dir".into()))?;
     Ok(base.join("sharepoint").join("sessions.json"))
+}
+
+/// `SHAREPOINT_BROWSER_PROFILE`, read as an OS string: it is a path, and a
+/// path that is not valid UTF-8 must reach the profile check that refuses it
+/// rather than silently fall back to a throwaway profile.
+fn browser_profile_from_env() -> Option<PathBuf> {
+    std::env::var_os(ENV_BROWSER_PROFILE)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Honor explicit XDG overrides on every OS, retaining native defaults.
@@ -307,6 +321,7 @@ pub fn resolve(
         endpoint_override: env(ENV_REST_ENDPOINT),
         cookie_override: env(ENV_COOKIE),
         browser: env(ENV_BROWSER),
+        browser_profile: browser_profile_from_env(),
     };
 
     Ok(ResolvedConfig {

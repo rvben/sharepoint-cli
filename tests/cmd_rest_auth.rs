@@ -14,6 +14,7 @@ fn sharepoint(server: &MockServer, cache: &std::path::Path) -> Command {
         .env("SHAREPOINT_REST_ENDPOINT", server.uri())
         .env_remove("SHAREPOINT_COOKIE")
         .env_remove("SHAREPOINT_BROWSER")
+        .env_remove("SHAREPOINT_BROWSER_PROFILE")
         .env_remove("SHAREPOINT_TENANT_ID")
         .env_remove("SHAREPOINT_CLIENT_ID");
     cmd
@@ -187,6 +188,208 @@ async fn login_with_missing_browser_is_input_error() {
         .code(2)
         .stderr(predicates::str::contains("launch"))
         .stderr(predicates::str::contains("missing-browser"));
+}
+
+/// A stand-in browser that exits at once without opening DevTools, as a
+/// Chromium does when another instance already holds its profile.
+#[cfg(unix)]
+fn exiting_browser(dir: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let browser = dir.join("fake-browser");
+    std::fs::write(&browser, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
+    browser
+}
+
+#[cfg(unix)]
+fn private_dir(parent: &std::path::Path, name: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = parent.join(name);
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    dir
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn login_reports_persistent_profile_in_use() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = private_dir(dir.path(), "sso-profile");
+    std::os::unix::fs::symlink("otherhost-4242", profile.join("SingletonLock")).unwrap();
+    sharepoint(&server, dir.path())
+        .env("SHAREPOINT_BROWSER", exiting_browser(dir.path()))
+        .env("SHAREPOINT_BROWSER_PROFILE", &profile)
+        .args(["--output", "json", "auth", "login"])
+        .assert()
+        .code(3)
+        .stderr(predicates::str::contains(
+            "is in use by another browser window",
+        ));
+    assert!(profile.is_dir(), "a persistent profile is never removed");
+}
+
+/// A stand-in browser that writes its own `DevToolsActivePort` (naming a
+/// port nothing listens on) into the profile it is given, then keeps running.
+#[cfg(unix)]
+fn browser_writing_devtools_port(dir: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let browser = dir.join("fake-browser");
+    std::fs::write(
+        &browser,
+        "#!/bin/sh\n\
+         for a; do case $a in --user-data-dir=*) d=${a#--user-data-dir=};; esac; done\n\
+         printf '1\\n/devtools/browser/fresh\\n' > \"$d/DevToolsActivePort\"\n\
+         exec sleep 30\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
+    browser
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn login_reads_devtools_port_its_browser_writes() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = private_dir(dir.path(), "sso-profile");
+    sharepoint(&server, dir.path())
+        .env(
+            "SHAREPOINT_BROWSER",
+            browser_writing_devtools_port(dir.path()),
+        )
+        .env("SHAREPOINT_BROWSER_PROFILE", &profile)
+        .args(["--output", "json", "auth", "login"])
+        .assert()
+        .code(3)
+        .stderr(predicates::str::contains("connect to browser DevTools"));
+}
+
+/// A `DevToolsActivePort` older than this launch names another browser's
+/// endpoint (an earlier run's, or a live one in another tool): it is neither
+/// used nor removed.
+#[cfg(unix)]
+#[tokio::test]
+async fn login_ignores_devtools_port_left_by_previous_run() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = private_dir(dir.path(), "sso-profile");
+    let port_file = profile.join("DevToolsActivePort");
+    std::fs::write(&port_file, "1\n/devtools/browser/gone\n").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&port_file)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+        .unwrap();
+    std::fs::write(profile.join("Cookies"), "kept").unwrap();
+    sharepoint(&server, dir.path())
+        .env("SHAREPOINT_BROWSER", exiting_browser(dir.path()))
+        .env("SHAREPOINT_BROWSER_PROFILE", &profile)
+        .args(["--output", "json", "auth", "login"])
+        .assert()
+        .code(3)
+        .stderr(predicates::str::contains(
+            "before its DevTools endpoint started",
+        ))
+        .stderr(predicates::str::contains("in use").not());
+    assert_eq!(
+        std::fs::read_to_string(&port_file).unwrap(),
+        "1\n/devtools/browser/gone\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(profile.join("Cookies")).unwrap(),
+        "kept"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn login_creates_missing_persistent_profile_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("share").join("sso-profile");
+    sharepoint(&server, dir.path())
+        .env("SHAREPOINT_BROWSER", exiting_browser(dir.path()))
+        .env("SHAREPOINT_BROWSER_PROFILE", &profile)
+        .args(["--output", "json", "auth", "login"])
+        .assert()
+        .code(3);
+    let mode = std::fs::metadata(&profile).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn login_refuses_persistent_profile_other_users_can_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("sso-profile");
+    std::fs::create_dir(&profile).unwrap();
+    std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o750)).unwrap();
+    sharepoint(&server, dir.path())
+        .env("SHAREPOINT_BROWSER", exiting_browser(dir.path()))
+        .env("SHAREPOINT_BROWSER_PROFILE", &profile)
+        .args(["--output", "json", "auth", "login"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains(
+            "accessible to other users (mode 750)",
+        ))
+        .stderr(predicates::str::contains("chmod 700"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn login_refuses_persistent_profile_owned_by_another_user() {
+    use std::os::unix::fs::MetadataExt;
+    // `/` belongs to root: the check cannot fire when the tests run as root.
+    let me = std::fs::metadata(std::env::temp_dir()).unwrap().uid();
+    if std::fs::metadata("/").unwrap().uid() == me {
+        return;
+    }
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    sharepoint(&server, dir.path())
+        .env("SHAREPOINT_BROWSER", exiting_browser(dir.path()))
+        .env("SHAREPOINT_BROWSER_PROFILE", "/")
+        .args(["--output", "json", "auth", "login"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("is owned by another user"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn login_refuses_persistent_profile_path_that_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut profile = dir.path().as_os_str().to_os_string();
+    profile.push(std::ffi::OsStr::from_bytes(b"/sso-\xff"));
+    sharepoint(&server, dir.path())
+        .env("SHAREPOINT_BROWSER", exiting_browser(dir.path()))
+        .env("SHAREPOINT_BROWSER_PROFILE", &profile)
+        .args(["--output", "json", "auth", "login"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("is not valid UTF-8"));
+}
+
+#[tokio::test]
+async fn login_refuses_persistent_profile_that_is_a_file() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("not-a-dir");
+    std::fs::write(&profile, "").unwrap();
+    sharepoint(&server, dir.path())
+        .env("SHAREPOINT_BROWSER", dir.path().join("missing-browser"))
+        .env("SHAREPOINT_BROWSER_PROFILE", &profile)
+        .args(["--output", "json", "auth", "login"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("is not a directory"));
 }
 
 #[tokio::test]

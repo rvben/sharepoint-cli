@@ -207,6 +207,7 @@ Environment overrides:
 - `SHAREPOINT_HOST` — SharePoint host for the `rest` backend, e.g. `contoso.sharepoint.com`
 - `SHAREPOINT_COOKIE` — session cookie header for the `rest` backend; skips the stored browser session
 - `SHAREPOINT_BROWSER` — browser executable that `auth login` launches for the `rest` backend
+- `SHAREPOINT_BROWSER_PROFILE`: browser profile directory `auth login` keeps between sign-ins, so single sign-on carries over (see [reusing a sign-in](#reusing-a-sign-in))
 
 ## Without Microsoft Graph (browser session)
 
@@ -230,8 +231,9 @@ sharepoint --profile work doctor
 ```
 
 - `auth login` needs a Chromium-based browser (Edge, Chrome, Chromium or Brave).
-  It launches it with a throwaway profile, waits up to five minutes for you to
-  finish signing in, then closes it. Set `SHAREPOINT_BROWSER` to pick one
+  It launches it with a throwaway profile (or the one in
+  `SHAREPOINT_BROWSER_PROFILE`, see [reusing a sign-in](#reusing-a-sign-in)),
+  waits up to five minutes for you to finish signing in, then closes it. Set `SHAREPOINT_BROWSER` to pick one
   explicitly.
 - A snap-packaged Chromium (the default `chromium` on Ubuntu) won't work: its
   private `/tmp` hides the browser's DevTools port file from the CLI. Point
@@ -249,6 +251,43 @@ sharepoint --profile work doctor
 - Tenants that require a compliant or managed device may block sign-in from a
   fresh browser profile.
 - For CI, pass `SHAREPOINT_COOKIE="FedAuth=…; rtFa=…"` instead of signing in.
+
+### Reusing a sign-in
+
+By default every `auth login` starts from an empty browser profile, so you go
+through password and MFA each time. Set `SHAREPOINT_BROWSER_PROFILE` to a
+directory and `auth login` keeps that profile instead. Once you are signed in
+to Microsoft there, later sign-ins finish on their own, also for other hosts
+and for other tools that use the same profile directory.
+
+```sh
+export SHAREPOINT_BROWSER_PROFILE="$HOME/.local/share/sso-browser"
+sharepoint auth login    # first time: password and MFA; answer Yes to "Stay signed in?"
+sharepoint auth login    # later: no prompts while the Microsoft session lasts
+```
+
+- Answer **Yes** to "Stay signed in?", so Microsoft stores a persistent
+  sign-in cookie. A session-only sign-in is not guaranteed to survive the
+  browser closing. How long a sign-in lasts is up to your organization's
+  sign-in policy.
+- Use a directory of its own, not your browser's everyday profile: current
+  Chrome and Edge refuse the DevTools connection `auth login` needs on their
+  default profile, and sharing it with your everyday browser would also mean
+  only one of them can run at a time.
+- The directory holds your Microsoft sign-in, so treat it like a password.
+  `auth login` creates it with mode 0700 and, on Linux and macOS, refuses one
+  owned by another user or one that other users can open. Access control
+  lists are not checked; on Windows the directory keeps the permissions it
+  inherits, which in your user profile are normally private to you.
+- While `auth login` runs, the browser's DevTools port listens on 127.0.0.1,
+  with or without a kept profile. On a machine shared with other users, any
+  local account can connect to it during that time and read the browser's
+  cookies, so sign in there only on a machine you trust.
+- Use the same browser for every tool that shares the directory (set
+  `SHAREPOINT_BROWSER`). Chrome and Edge encrypt cookies differently, so a
+  profile written by one is not signed in for the other.
+- Only one browser can use a profile at a time. If another window has it
+  open, `auth login` says so; close that window and try again.
 
 ## License
 

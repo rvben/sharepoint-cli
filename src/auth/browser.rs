@@ -1,12 +1,13 @@
 //! Interactive browser sign-in for the SharePoint REST backend.
 //!
-//! Launches a Chromium-family browser with a throwaway profile and the
-//! DevTools protocol bound to 127.0.0.1, waits for the user to finish SSO,
+//! Launches a Chromium-family browser with a throwaway profile (or the one
+//! kept in `SHAREPOINT_BROWSER_PROFILE`) and the DevTools protocol bound to
+//! 127.0.0.1, waits for the user to finish SSO,
 //! then reads the `FedAuth`/`rtFa` cookies via `Storage.getCookies`. The
 //! cookie values are secrets: never print or log them.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
@@ -14,12 +15,14 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+use crate::config::ENV_BROWSER_PROFILE;
 use crate::error::{CliError, Result};
 
 pub(crate) const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const BROWSER_START_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(750);
 const SESSION_COOKIES: [&str; 2] = ["FedAuth", "rtFa"];
+const DEVTOOLS_ACTIVE_PORT: &str = "DevToolsActivePort";
 const LOGIN_CANCELLED: &str = "login cancelled: the browser was closed before sign-in completed";
 
 const CANDIDATES: &[&str] = &[
@@ -80,6 +83,124 @@ fn launch_args(user_data_dir: &Path, start_url: &str) -> Vec<String> {
         "--new-window".into(),
         start_url.into(),
     ]
+}
+
+/// The browser profile directory used for one sign-in.
+pub(crate) enum ProfileDir {
+    /// Fresh profile, removed when sign-in ends.
+    Throwaway(tempfile::TempDir),
+    /// Directory kept between sign-ins, so an identity-provider session (for
+    /// example a Microsoft Entra "stay signed in" cookie) carries over and
+    /// later sign-ins can finish without a password or MFA prompt.
+    Persistent(PathBuf),
+}
+
+impl ProfileDir {
+    pub(crate) fn throwaway() -> Result<Self> {
+        tempfile::Builder::new()
+            .prefix("sharepoint-login-")
+            .tempdir()
+            .map(Self::Throwaway)
+            .map_err(|e| CliError::Other(format!("create browser profile dir: {e}")))
+    }
+
+    /// Use `dir` as a persistent profile: create it (mode 0700 on Unix) when
+    /// missing, and refuse it when another user owns it or can reach it, since
+    /// it holds sign-in cookies. A `DevToolsActivePort` already in it is left
+    /// alone: it may belong to another tool's browser that is still running,
+    /// and `wait_for_devtools` ignores a file older than its own launch.
+    pub(crate) fn persistent(dir: &Path) -> Result<Self> {
+        if dir.to_str().is_none() {
+            return Err(CliError::Input(format!(
+                "{ENV_BROWSER_PROFILE}={} is not valid UTF-8; choose a path made of UTF-8 \
+                 characters",
+                dir.display()
+            )));
+        }
+        match std::fs::metadata(dir) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => create_private_dir(dir)?,
+            Err(e) => {
+                return Err(CliError::Other(format!(
+                    "read browser profile dir {}: {e}",
+                    dir.display()
+                )));
+            }
+        }
+        // Check what is there now, including a directory just created: the
+        // name may have been taken by someone else in between.
+        let meta = std::fs::metadata(dir).map_err(|e| {
+            CliError::Other(format!("read browser profile dir {}: {e}", dir.display()))
+        })?;
+        if !meta.is_dir() {
+            return Err(CliError::Input(format!(
+                "{ENV_BROWSER_PROFILE}={} is not a directory",
+                dir.display()
+            )));
+        }
+        check_private(dir, &meta)?;
+        Ok(Self::Persistent(dir.to_path_buf()))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Self::Throwaway(dir) => dir.path(),
+            Self::Persistent(dir) => dir,
+        }
+    }
+
+    /// True when a running browser holds this profile. Chromium marks a
+    /// profile in use with `SingletonLock` (a symlink, Linux and macOS) or
+    /// `lockfile` (Windows); a second browser started on it hands its window
+    /// to the first and exits without opening DevTools.
+    fn locked(&self) -> bool {
+        matches!(self, Self::Persistent(_))
+            && ["SingletonLock", "lockfile"]
+                .iter()
+                .any(|name| std::fs::symlink_metadata(self.path().join(name)).is_ok())
+    }
+}
+
+#[cfg(unix)]
+fn check_private(dir: &Path, meta: &std::fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    if meta.uid() != me {
+        return Err(CliError::Input(format!(
+            "{ENV_BROWSER_PROFILE}={} is owned by another user and would expose sign-in \
+             cookies to them; choose a directory of your own",
+            dir.display()
+        )));
+    }
+    let mode = meta.mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(CliError::Input(format!(
+            "{ENV_BROWSER_PROFILE}={} is accessible to other users (mode {mode:o}) and would \
+             expose sign-in cookies; run `chmod 700 {}`",
+            dir.display(),
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_private(_dir: &Path, _meta: &std::fs::Metadata) -> Result<()> {
+    Ok(())
+}
+
+fn create_private_dir(dir: &Path) -> Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
+        .map_err(|e| CliError::Other(format!("create browser profile dir {}: {e}", dir.display())))
 }
 
 /// Parse `DevToolsActivePort`: line 1 is the port, line 2 the browser ws path.
@@ -181,19 +302,31 @@ impl Cdp {
     }
 }
 
+/// Wait for the browser started at `launched` to write `DevToolsActivePort`.
+/// A file written before that is ignored: it is left by an earlier run, or
+/// by another browser that holds a kept profile, and names its endpoint, not
+/// ours. The comparison is exact on purpose: connecting to another tool's
+/// browser would drive and finally close it, so a file system that rounds
+/// modification times down errs towards a start timeout instead.
 async fn wait_for_devtools(
-    user_data_dir: &Path,
+    profile: &ProfileDir,
     child: &mut tokio::process::Child,
+    launched: SystemTime,
 ) -> Result<(u16, String)> {
-    let file = user_data_dir.join("DevToolsActivePort");
+    let file = profile.path().join(DEVTOOLS_ACTIVE_PORT);
     let deadline = tokio::time::Instant::now() + BROWSER_START_TIMEOUT;
     loop {
-        if let Ok(text) = tokio::fs::read_to_string(&file).await
+        if let Ok(meta) = tokio::fs::metadata(&file).await
+            && meta.modified().is_ok_and(|written| written >= launched)
+            && let Ok(text) = tokio::fs::read_to_string(&file).await
             && let Some(found) = parse_devtools_active_port(&text)
         {
             return Ok(found);
         }
         if let Ok(Some(status)) = child.try_wait() {
+            if profile.locked() {
+                return Err(profile_in_use(profile.path()));
+            }
             return Err(CliError::Auth(format!(
                 "browser exited ({status}) before its DevTools endpoint started"
             )));
@@ -208,6 +341,14 @@ async fn wait_for_devtools(
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+fn profile_in_use(dir: &Path) -> CliError {
+    CliError::Auth(format!(
+        "browser profile {} is in use by another browser window; close it and run \
+         `sharepoint auth login` again",
+        dir.display()
+    ))
 }
 
 /// Result of checking one candidate cookie header.
@@ -261,14 +402,16 @@ where
     }
 }
 
-/// Launch the browser at `start_url`, wait for SSO and return a cookie header
-/// for `host` that `probe` accepts. `probe` is called with each new candidate
-/// (cookies can appear before the session is fully established).
+/// Launch the browser on `profile` at `start_url`, wait for SSO and return a
+/// cookie header for `host` that `probe` accepts. `probe` is called with each
+/// new candidate (cookies can appear before the session is fully established).
 ///
 /// The whole wait is bounded by `LOGIN_TIMEOUT` and interruptible with Ctrl-C;
-/// either way the browser is shut down and its profile directory removed.
+/// either way the browser is shut down, which also writes a persistent
+/// profile's cookies to disk, and a throwaway profile is removed on drop.
 pub(crate) async fn capture_session<F, Fut>(
     browser: &Path,
+    profile: ProfileDir,
     start_url: &str,
     host: &str,
     mut probe: F,
@@ -277,10 +420,7 @@ where
     F: FnMut(String) -> Fut,
     Fut: std::future::Future<Output = Result<Probe>>,
 {
-    let profile = tempfile::Builder::new()
-        .prefix("sharepoint-login-")
-        .tempdir()
-        .map_err(|e| CliError::Other(format!("create browser profile dir: {e}")))?;
+    let launched = SystemTime::now();
     let mut child = tokio::process::Command::new(browser)
         .args(launch_args(profile.path(), start_url))
         .stdin(std::process::Stdio::null())
@@ -294,7 +434,7 @@ where
     let mut cdp: Option<Cdp> = None;
     let mut last_rejection: Option<String> = None;
     let session = async {
-        let (port, path) = wait_for_devtools(profile.path(), &mut child).await?;
+        let (port, path) = wait_for_devtools(&profile, &mut child, launched).await?;
         let cdp = cdp.insert(Cdp::connect(port, &path).await?);
         poll_for_session(cdp, host, &mut probe, &mut last_rejection).await
     };
@@ -305,8 +445,9 @@ where
         Ok(()) = tokio::signal::ctrl_c() => Err(CliError::Auth(LOGIN_CANCELLED.into())),
     };
 
-    // Best effort: ask the browser to close, then make sure it is gone before
-    // the throwaway profile directory is removed.
+    // Best effort: ask the browser to close, so it saves a persistent
+    // profile's cookies, then make sure it is gone before a throwaway profile
+    // directory is removed.
     if let Some(cdp) = cdp.as_mut() {
         let _ = tokio::time::timeout(Duration::from_secs(2), cdp.call("Browser.close", json!({})))
             .await;

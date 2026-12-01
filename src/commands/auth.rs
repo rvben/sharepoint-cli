@@ -223,6 +223,10 @@ async fn rest_login(rt: &Runtime) -> Result<()> {
     let host = rt.cfg.rest.require_host()?.to_string();
     let endpoint = rt.cfg.rest.endpoint()?;
     let browser_path = browser::find_browser(rt.cfg.rest.browser.as_deref())?;
+    let profile = match &rt.cfg.rest.browser_profile {
+        Some(dir) => browser::ProfileDir::persistent(dir)?,
+        None => browser::ProfileDir::throwaway()?,
+    };
     rt.out.print_required_prompt(&format!(
         "Opening {} — sign in to https://{host}/ in the new window (timeout {}s).",
         browser_path.display(),
@@ -234,6 +238,7 @@ async fn rest_login(rt: &Runtime) -> Result<()> {
     // is reported if the login eventually times out).
     let cookie = browser::capture_session(
         &browser_path,
+        profile,
         &format!("https://{host}/"),
         &host,
         |candidate| {
