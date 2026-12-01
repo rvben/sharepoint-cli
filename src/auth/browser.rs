@@ -7,7 +7,7 @@
 //! cookie values are secrets: never print or log them.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
@@ -21,6 +21,10 @@ use crate::error::{CliError, Result};
 pub(crate) const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const BROWSER_START_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(750);
+/// How long a browser gets to exit once sign-in ends, before it is killed.
+const BROWSER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The same for a browser asked to close a kept profile, which it saves first.
+const KEPT_PROFILE_CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 const SESSION_COOKIES: [&str; 2] = ["FedAuth", "rtFa"];
 const DEVTOOLS_ACTIVE_PORT: &str = "DevToolsActivePort";
 const LOGIN_CANCELLED: &str = "login cancelled: the browser was closed before sign-in completed";
@@ -108,7 +112,7 @@ impl ProfileDir {
     /// missing, and refuse it when another user owns it or can reach it, since
     /// it holds sign-in cookies. A `DevToolsActivePort` already in it is left
     /// alone: it may belong to another tool's browser that is still running,
-    /// and `wait_for_devtools` ignores a file older than its own launch.
+    /// and `wait_for_devtools` ignores it until the browser it starts rewrites it.
     pub(crate) fn persistent(dir: &Path) -> Result<Self> {
         if dir.to_str().is_none() {
             return Err(CliError::Input(format!(
@@ -302,27 +306,23 @@ impl Cdp {
     }
 }
 
-/// Wait for the browser started at `launched` to write `DevToolsActivePort`.
-/// A file written before that is ignored: it is left by an earlier run, or
-/// by another browser that holds a kept profile, and names its endpoint, not
-/// ours. The comparison is exact on purpose: connecting to another tool's
-/// browser would drive and finally close it, so a file system that rounds
-/// modification times down errs towards a start timeout instead.
+/// Wait for the browser to write its own `DevToolsActivePort`. `previous` is
+/// what the file held before the launch: a file left by an earlier run, or by
+/// another browser still running on a kept profile, names that browser's
+/// endpoint, and connecting to it would drive and finally close that browser.
+/// Every browser start writes a new endpoint path, so the file is ours once
+/// its contents differ. File times would not do: they come from a clock that
+/// can trail the one the launch is timed with.
 async fn wait_for_devtools(
     profile: &ProfileDir,
     child: &mut tokio::process::Child,
-    launched: SystemTime,
+    previous: Option<&str>,
 ) -> Result<(u16, String)> {
     let file = profile.path().join(DEVTOOLS_ACTIVE_PORT);
     let deadline = tokio::time::Instant::now() + BROWSER_START_TIMEOUT;
     loop {
-        if let Ok(meta) = tokio::fs::metadata(&file).await
-            && meta.modified().is_ok_and(|written| written >= launched)
-            && let Ok(text) = tokio::fs::read_to_string(&file).await
-            && let Some(found) = parse_devtools_active_port(&text)
-        {
-            return Ok(found);
-        }
+        // Exit is checked first: once the browser has handed its window to a
+        // holder of the profile, a changed port file is the holder's.
         if let Ok(Some(status)) = child.try_wait() {
             if profile.locked() {
                 return Err(profile_in_use(profile.path()));
@@ -330,6 +330,12 @@ async fn wait_for_devtools(
             return Err(CliError::Auth(format!(
                 "browser exited ({status}) before its DevTools endpoint started"
             )));
+        }
+        if let Ok(text) = tokio::fs::read_to_string(&file).await
+            && previous != Some(text.as_str())
+            && let Some(found) = parse_devtools_active_port(&text)
+        {
+            return Ok(found);
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(CliError::Auth(
@@ -420,7 +426,7 @@ where
     F: FnMut(String) -> Fut,
     Fut: std::future::Future<Output = Result<Probe>>,
 {
-    let launched = SystemTime::now();
+    let previous_port = std::fs::read_to_string(profile.path().join(DEVTOOLS_ACTIVE_PORT)).ok();
     let mut child = tokio::process::Command::new(browser)
         .args(launch_args(profile.path(), start_url))
         .stdin(std::process::Stdio::null())
@@ -434,7 +440,8 @@ where
     let mut cdp: Option<Cdp> = None;
     let mut last_rejection: Option<String> = None;
     let session = async {
-        let (port, path) = wait_for_devtools(&profile, &mut child, launched).await?;
+        let (port, path) =
+            wait_for_devtools(&profile, &mut child, previous_port.as_deref()).await?;
         let cdp = cdp.insert(Cdp::connect(port, &path).await?);
         poll_for_session(cdp, host, &mut probe, &mut last_rejection).await
     };
@@ -447,12 +454,26 @@ where
 
     // Best effort: ask the browser to close, so it saves a persistent
     // profile's cookies, then make sure it is gone before a throwaway profile
-    // directory is removed.
-    if let Some(cdp) = cdp.as_mut() {
-        let _ = tokio::time::timeout(Duration::from_secs(2), cdp.call("Browser.close", json!({})))
-            .await;
+    // directory is removed. A browser closing a kept profile can take several
+    // seconds to write it, and killing it part-way loses what it had not yet
+    // saved, so it gets longer; a second Ctrl-C stops waiting.
+    let grace = match cdp.as_mut() {
+        Some(cdp) => {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(2), cdp.call("Browser.close", json!({})))
+                    .await;
+            if matches!(profile, ProfileDir::Persistent(_)) {
+                KEPT_PROFILE_CLOSE_TIMEOUT
+            } else {
+                BROWSER_CLOSE_TIMEOUT
+            }
+        }
+        None => BROWSER_CLOSE_TIMEOUT,
+    };
+    tokio::select! {
+        _ = tokio::time::timeout(grace, child.wait()) => {}
+        Ok(()) = tokio::signal::ctrl_c() => {}
     }
-    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
     let _ = child.kill().await;
     result
 }
