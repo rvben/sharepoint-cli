@@ -30,6 +30,70 @@ pub const ENV_COOKIE: &str = "SHAREPOINT_COOKIE";
 pub const ENV_BROWSER: &str = "SHAREPOINT_BROWSER";
 pub const ENV_BROWSER_PROFILE: &str = "SHAREPOINT_BROWSER_PROFILE";
 
+/// An environment variable users can set, as `sharepoint schema` lists it.
+pub struct EnvVar {
+    pub name: &'static str,
+    pub description: &'static str,
+}
+
+/// Every environment variable meant for users, in README order. The endpoint
+/// overrides that point the CLI at test servers are documented in
+/// `docs/testing.md` instead.
+pub const ENVIRONMENT: &[EnvVar] = &[
+    EnvVar {
+        name: ENV_PROFILE,
+        description: "Active profile name.",
+    },
+    EnvVar {
+        name: ENV_TENANT,
+        description: "Tenant ID or domain override.",
+    },
+    EnvVar {
+        name: ENV_CLIENT_ID,
+        description: "Entra application (client) ID; required for the graph backend.",
+    },
+    EnvVar {
+        name: ENV_DEFAULT_SITE,
+        description: "Site that references without one resolve against, overriding the profile's default_site.",
+    },
+    EnvVar {
+        name: ENV_READ_ONLY,
+        description: "Block operations that change SharePoint content when 1, true, yes or on.",
+    },
+    EnvVar {
+        name: ENV_BACKEND,
+        description: "graph (default) or rest.",
+    },
+    EnvVar {
+        name: ENV_SHAREPOINT_HOST,
+        description: "SharePoint host for the rest backend, e.g. contoso.sharepoint.com.",
+    },
+    EnvVar {
+        name: ENV_COOKIE,
+        description: "Session cookie header for the rest backend; skips the stored browser session.",
+    },
+    EnvVar {
+        name: ENV_BROWSER,
+        description: "Browser executable that auth login launches for the rest backend.",
+    },
+    EnvVar {
+        name: ENV_BROWSER_PROFILE,
+        description: "Browser profile directory auth login keeps between sign-ins, so single sign-on carries over.",
+    },
+    EnvVar {
+        name: ENV_ACCESS_TOKEN,
+        description: "Graph access token used as is, without refresh (for CI).",
+    },
+    EnvVar {
+        name: ENV_REFRESH_TOKEN,
+        description: "Graph refresh token that signs in when no cached token is valid (for CI).",
+    },
+    EnvVar {
+        name: ENV_DEBUG_HTTP,
+        description: "Include the response body in Graph error messages when 1, true, yes or on.",
+    },
+];
+
 pub const DEFAULT_PROFILE: &str = "default";
 pub const DEFAULT_GRAPH_ENDPOINT: &str = "https://graph.microsoft.com/v1.0";
 pub const DEFAULT_LOGIN_ENDPOINT: &str = "https://login.microsoftonline.com";
@@ -386,6 +450,26 @@ mod tests {
 
     fn empty_env(_: &str) -> Option<String> {
         None
+    }
+
+    /// Every variable declared here is in `ENVIRONMENT` (and so in the schema),
+    /// apart from the test-server endpoint overrides.
+    #[test]
+    fn environment_lists_every_declared_variable() {
+        let testing_only = [ENV_GRAPH_ENDPOINT, ENV_LOGIN_ENDPOINT, ENV_REST_ENDPOINT];
+        let declared: Vec<&str> = include_str!("config.rs")
+            .lines()
+            .filter_map(|line| line.strip_prefix("pub const ENV_"))
+            .filter_map(|rest| rest.split('"').nth(1))
+            .collect();
+        assert!(declared.contains(&"SHAREPOINT_BROWSER_PROFILE"));
+        for name in declared {
+            assert_eq!(
+                ENVIRONMENT.iter().any(|var| var.name == name),
+                !testing_only.contains(&name),
+                "{name}: listed in ENVIRONMENT exactly when it is not a testing override"
+            );
+        }
     }
 
     #[test]

@@ -61,6 +61,48 @@ fn schema_can_select_one_command() {
         );
 }
 
+/// The README's "Environment overrides" list and the schema's `x-environment`
+/// name the same variables in the same order, so neither drifts from the other.
+#[test]
+fn schema_environment_matches_readme() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = support::isolated_command(dir.path())
+        .args(["schema", "--command", "auth login"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let schema_doc: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    let from_schema: Vec<&str> = schema_doc["x-environment"]
+        .as_array()
+        .expect("schema lists x-environment, also for one selected command")
+        .iter()
+        .map(|var| {
+            assert!(
+                var["description"].as_str().is_some_and(|d| !d.is_empty()),
+                "{var} needs a description"
+            );
+            var["name"].as_str().unwrap()
+        })
+        .collect();
+
+    let readme = include_str!("../README.md");
+    let section = readme
+        .split_once("Environment overrides")
+        .expect("README has an Environment overrides list")
+        .1;
+    let from_readme: Vec<&str> = section
+        .lines()
+        .skip_while(|line| !line.starts_with("- `"))
+        .take_while(|line| line.starts_with("- `"))
+        .map(|line| line[3..].split('`').next().unwrap())
+        .collect();
+
+    assert!(from_schema.contains(&"SHAREPOINT_BROWSER_PROFILE"));
+    assert_eq!(from_schema, from_readme);
+}
+
 #[test]
 fn doctor_offline_is_actionable_without_configuration() {
     let dir = tempfile::tempdir().unwrap();

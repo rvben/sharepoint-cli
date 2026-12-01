@@ -112,6 +112,12 @@ pub enum Command {
 #[derive(Debug, Subcommand)]
 pub enum AuthCmd {
     /// Sign in: device-code flow (graph backend) or interactive browser (rest backend).
+    ///
+    /// The rest backend signs in through a Chromium-based browser.
+    /// SHAREPOINT_BROWSER picks its executable, and SHAREPOINT_BROWSER_PROFILE
+    /// names a profile directory kept between sign-ins, so single sign-on
+    /// carries over. `sharepoint schema` lists every environment variable
+    /// under x-environment.
     Login,
     /// Sign out: delete cached tokens (graph backend) or the stored browser session (rest backend).
     Logout,

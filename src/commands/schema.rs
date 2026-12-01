@@ -455,6 +455,10 @@ fn flatten_commands(commands: &[Value], prefix: &str, output: &mut Vec<Value>) {
 
 fn enrich_v0_3(schema: &mut Value) {
     schema["output"] = json!({"tty":"text","piped":"json"});
+    schema["x-environment"] = crate::config::ENVIRONMENT
+        .iter()
+        .map(|var| json!({"name": var.name, "description": var.description}))
+        .collect();
     let source = schema["commands"].as_array().cloned().unwrap_or_default();
     let mut commands = Vec::new();
     flatten_commands(&source, "", &mut commands);

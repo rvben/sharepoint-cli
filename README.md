@@ -198,16 +198,22 @@ For the default **Graph backend**, supply two things before signing in:
 The **REST backend** needs a SharePoint host and browser sign-in, with no tenant
 or client ID. See [browser-session setup](#without-microsoft-graph-browser-session).
 
-Environment overrides:
+Environment overrides (`sharepoint schema` lists the same set under
+`x-environment`):
 
-- `SHAREPOINT_PROFILE` — active profile name
-- `SHAREPOINT_TENANT_ID` — tenant override
-- `SHAREPOINT_CLIENT_ID` — Entra application (client) ID — **required** for the `graph` backend
-- `SHAREPOINT_BACKEND` — `graph` (default) or `rest`
-- `SHAREPOINT_HOST` — SharePoint host for the `rest` backend, e.g. `contoso.sharepoint.com`
-- `SHAREPOINT_COOKIE` — session cookie header for the `rest` backend; skips the stored browser session
-- `SHAREPOINT_BROWSER` — browser executable that `auth login` launches for the `rest` backend
+- `SHAREPOINT_PROFILE`: active profile name
+- `SHAREPOINT_TENANT_ID`: tenant override
+- `SHAREPOINT_CLIENT_ID`: Entra application (client) ID, **required** for the `graph` backend
+- `SHAREPOINT_DEFAULT_SITE`: site that references without one resolve against, overriding the profile's `default_site`
+- `SHAREPOINT_READ_ONLY`: block operations that change SharePoint content when `1`, `true`, `yes` or `on`
+- `SHAREPOINT_BACKEND`: `graph` (default) or `rest`
+- `SHAREPOINT_HOST`: SharePoint host for the `rest` backend, e.g. `contoso.sharepoint.com`
+- `SHAREPOINT_COOKIE`: session cookie header for the `rest` backend; skips the stored browser session
+- `SHAREPOINT_BROWSER`: browser executable that `auth login` launches for the `rest` backend
 - `SHAREPOINT_BROWSER_PROFILE`: browser profile directory `auth login` keeps between sign-ins, so single sign-on carries over (see [reusing a sign-in](#reusing-a-sign-in))
+- `SHAREPOINT_ACCESS_TOKEN`: Graph access token used as is, without refresh (for CI)
+- `SHAREPOINT_REFRESH_TOKEN`: Graph refresh token that signs in when no cached token is valid (for CI)
+- `SHAREPOINT_DEBUG_HTTP`: include the response body in Graph error messages when `1`, `true`, `yes` or `on`
 
 ## Without Microsoft Graph (browser session)
 
