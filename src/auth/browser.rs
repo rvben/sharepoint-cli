@@ -110,9 +110,10 @@ impl ProfileDir {
 
     /// Use `dir` as a persistent profile: create it (mode 0700 on Unix) when
     /// missing, and refuse it when another user owns it or can reach it, since
-    /// it holds sign-in cookies. A `DevToolsActivePort` already in it is left
-    /// alone: it may belong to another tool's browser that is still running,
-    /// and `wait_for_devtools` ignores it until the browser it starts rewrites it.
+    /// it holds sign-in cookies, or while a running browser holds it. A
+    /// `DevToolsActivePort` already in it is left alone: it may belong to
+    /// another tool's browser that is still running, and `wait_for_devtools`
+    /// ignores it until the browser it starts rewrites it.
     pub(crate) fn persistent(dir: &Path) -> Result<Self> {
         if dir.to_str().is_none() {
             return Err(CliError::Input(format!(
@@ -143,6 +144,12 @@ impl ProfileDir {
             )));
         }
         check_private(dir, &meta)?;
+        // A browser started on a profile another one holds hands its window
+        // over and exits, and until it exits the holder's port file cannot be
+        // told from its own; refuse before launching one.
+        if profile_lock_held(dir) {
+            return Err(profile_in_use(dir));
+        }
         Ok(Self::Persistent(dir.to_path_buf()))
     }
 
@@ -153,16 +160,54 @@ impl ProfileDir {
         }
     }
 
-    /// True when a running browser holds this profile. Chromium marks a
-    /// profile in use with `SingletonLock` (a symlink, Linux and macOS) or
-    /// `lockfile` (Windows); a second browser started on it hands its window
-    /// to the first and exits without opening DevTools.
-    fn locked(&self) -> bool {
-        matches!(self, Self::Persistent(_))
-            && ["SingletonLock", "lockfile"]
-                .iter()
-                .any(|name| std::fs::symlink_metadata(self.path().join(name)).is_ok())
+    /// True when a running browser holds this profile; a second browser
+    /// started on it hands its window to the first and exits without opening
+    /// DevTools.
+    fn held(&self) -> bool {
+        matches!(self, Self::Persistent(_)) && profile_lock_held(self.path())
     }
+}
+
+/// Chromium marks a profile in use with a `SingletonLock` symlink naming
+/// `<host>-<pid>`, and treats it as held unless it names this host and a
+/// process that no longer runs; such a stale lock it clears on start.
+#[cfg(unix)]
+fn profile_lock_held(dir: &Path) -> bool {
+    let Ok(target) = std::fs::read_link(dir.join("SingletonLock")) else {
+        return false;
+    };
+    let target = target.to_string_lossy();
+    let Some((host, pid)) = target.rsplit_once('-') else {
+        return false;
+    };
+    let Some(pid) = pid.parse::<libc::pid_t>().ok().filter(|&pid| pid > 0) else {
+        return false;
+    };
+    if local_hostname().is_some_and(|local| local != host) {
+        return true;
+    }
+    // SAFETY: kill with signal 0 only checks that the process exists.
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(unix)]
+fn local_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is valid for its whole length, and gethostname
+    // writes at most that many bytes.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0)?;
+    String::from_utf8(buf[..end].to_vec()).ok()
+}
+
+/// Chromium on Windows holds `lockfile` open with delete-on-close, so it
+/// exists only while a browser runs on the profile.
+#[cfg(not(unix))]
+fn profile_lock_held(dir: &Path) -> bool {
+    dir.join("lockfile").exists()
 }
 
 #[cfg(unix)]
@@ -324,7 +369,7 @@ async fn wait_for_devtools(
         // Exit is checked first: once the browser has handed its window to a
         // holder of the profile, a changed port file is the holder's.
         if let Ok(Some(status)) = child.try_wait() {
-            if profile.locked() {
+            if profile.held() {
                 return Err(profile_in_use(profile.path()));
             }
             return Err(CliError::Auth(format!(

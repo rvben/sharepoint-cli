@@ -210,22 +210,76 @@ fn private_dir(parent: &std::path::Path, name: &str) -> std::path::PathBuf {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn login_reports_persistent_profile_in_use() {
+fn local_hostname() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is valid for its whole length.
+    assert_eq!(
+        unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) },
+        0
+    );
+    let end = buf.iter().position(|&b| b == 0).unwrap();
+    String::from_utf8(buf[..end].to_vec()).unwrap()
+}
+
+/// Runs `auth login` on a kept profile whose `SingletonLock` names `lock`.
+#[cfg(unix)]
+async fn login_with_profile_lock(lock: &str) -> assert_cmd::assert::Assert {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
     let profile = private_dir(dir.path(), "sso-profile");
-    std::os::unix::fs::symlink("otherhost-4242", profile.join("SingletonLock")).unwrap();
-    sharepoint(&server, dir.path())
+    std::os::unix::fs::symlink(lock, profile.join("SingletonLock")).unwrap();
+    let assert = sharepoint(&server, dir.path())
         .env("SHAREPOINT_BROWSER", exiting_browser(dir.path()))
         .env("SHAREPOINT_BROWSER_PROFILE", &profile)
         .args(["--output", "json", "auth", "login"])
-        .assert()
-        .code(3)
-        .stderr(predicates::str::contains(
-            "is in use by another browser window",
-        ));
+        .assert();
     assert!(profile.is_dir(), "a persistent profile is never removed");
+    assert
+}
+
+/// A browser started on a profile another one holds hands its window over and
+/// exits, and until then the holder's port file cannot be told from its own;
+/// the CLI refuses before launching one.
+#[cfg(unix)]
+#[tokio::test]
+async fn login_refuses_profile_locked_from_another_host() {
+    let assert = login_with_profile_lock("otherhost-4242").await;
+    // No "Opening ..." prompt: the browser is never started.
+    assert.code(3).stderr(
+        predicates::str::contains("is in use by another browser window")
+            .and(predicates::str::contains("Opening").not()),
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn login_refuses_profile_locked_by_running_process() {
+    let lock = format!("{}-{}", local_hostname(), std::process::id());
+    let assert = login_with_profile_lock(&lock).await;
+    // No "Opening ..." prompt: the browser is never started.
+    assert.code(3).stderr(
+        predicates::str::contains("is in use by another browser window")
+            .and(predicates::str::contains("Opening").not()),
+    );
+}
+
+/// A lock naming this host and a process that no longer runs is left by a
+/// browser that crashed; Chromium clears it, so login goes ahead.
+#[cfg(unix)]
+#[tokio::test]
+async fn login_ignores_stale_profile_lock() {
+    let mut exited = std::process::Command::new("true").spawn().unwrap();
+    let pid = exited.id();
+    exited.wait().unwrap();
+    let lock = format!("{}-{pid}", local_hostname());
+    let assert = login_with_profile_lock(&lock).await;
+    assert.code(3).stderr(
+        predicates::str::contains("Opening")
+            .and(predicates::str::contains(
+                "before its DevTools endpoint started",
+            ))
+            .and(predicates::str::contains("in use").not()),
+    );
 }
 
 /// A stand-in browser that writes a fresh `DevToolsActivePort` (naming a port
@@ -274,29 +328,33 @@ async fn login_reads_devtools_port_its_browser_writes() {
         .stderr(predicates::str::contains("refused"));
 }
 
-/// A browser started on a locked profile hands its window to the holder and
-/// exits; a port file that changes meanwhile is the holder's (written as it
-/// starts up), so the CLI reports the profile in use and never connects.
+/// A profile taken by another browser while ours starts: ours hands its window
+/// over and exits, and the CLI reports the profile in use.
 #[cfg(unix)]
 #[tokio::test]
-async fn login_ignores_devtools_port_written_while_its_browser_hands_off() {
+async fn login_reports_profile_taken_while_its_browser_starts() {
+    use std::os::unix::fs::PermissionsExt;
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
     let profile = private_dir(dir.path(), "sso-profile");
-    std::os::unix::fs::symlink("otherhost-4242", profile.join("SingletonLock")).unwrap();
+    let browser = dir.path().join("fake-browser");
+    std::fs::write(
+        &browser,
+        "#!/bin/sh\n\
+         for a; do case $a in --user-data-dir=*) d=${a#--user-data-dir=};; esac; done\n\
+         ln -s otherhost-4242 \"$d/SingletonLock\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
     sharepoint(&server, dir.path())
-        .env(
-            "SHAREPOINT_BROWSER",
-            browser_writing_devtools_port(dir.path(), "exit 0"),
-        )
+        .env("SHAREPOINT_BROWSER", &browser)
         .env("SHAREPOINT_BROWSER_PROFILE", &profile)
         .args(["--output", "json", "auth", "login"])
         .assert()
         .code(3)
         .stderr(predicates::str::contains(
             "is in use by another browser window",
-        ))
-        .stderr(predicates::str::contains("connect to browser DevTools").not());
+        ));
 }
 
 /// A stand-in DevTools endpoint: serves the session cookies for `HOST` and,
