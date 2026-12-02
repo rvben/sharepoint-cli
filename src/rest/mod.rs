@@ -136,6 +136,13 @@ impl RestClient {
         }
     }
 
+    /// Browser URL of the item at `server_relative` (a decoded path), with
+    /// every path segment percent-encoded, so a `#`, `?` or `%` in a name
+    /// stays part of the path.
+    pub(crate) fn item_url(&self, server_relative: &str) -> String {
+        self.public_url(&crate::graph::drives::encode_path_segments(server_relative))
+    }
+
     fn check_host(&self, url: &str) -> Result<()> {
         let target =
             url::Url::parse(url).map_err(|_| CliError::Input(format!("invalid URL '{url}'")))?;

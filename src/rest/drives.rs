@@ -184,7 +184,7 @@ fn folder_item(client: &RestClient, drive: &Drive, f: RestFolder) -> DriveItem {
     });
     DriveItem {
         parent_reference: parent_ref(drive, &f.server_relative_url),
-        web_url: Some(client.public_url(&f.server_relative_url)),
+        web_url: Some(client.item_url(&f.server_relative_url)),
         id: f.unique_id,
         name: f.name,
         size: None,
@@ -201,7 +201,7 @@ fn folder_item(client: &RestClient, drive: &Drive, f: RestFolder) -> DriveItem {
 fn file_item(client: &RestClient, drive: &Drive, f: RestFile) -> DriveItem {
     DriveItem {
         parent_reference: parent_ref(drive, &f.server_relative_url),
-        web_url: Some(client.public_url(&f.server_relative_url)),
+        web_url: Some(client.item_url(&f.server_relative_url)),
         id: f.unique_id,
         name: f.name,
         size: f.length,
@@ -413,7 +413,24 @@ mod tests {
         assert_eq!(v["path"], "/A/c.txt");
         assert_eq!(
             v["web_url"],
-            "https://contoso.sharepoint.com/sites/M/Shared Documents/A/c.txt"
+            "https://contoso.sharepoint.com/sites/M/Shared%20Documents/A/c.txt"
         );
+    }
+
+    #[test]
+    fn web_urls_keep_reserved_characters_in_the_path() {
+        let c = RestClient::with_host("http://127.0.0.1:1", "contoso.sharepoint.com", "c").unwrap();
+        let f: RestFile = serde_json::from_str(
+            r#"{"UniqueId":"U","Name":"O'Brien #1 %.txt","ServerRelativeUrl":"/sites/M/Shared Documents/A?/O'Brien #1 %.txt"}"#,
+        )
+        .unwrap();
+        let url = file_item(&c, &drive(), f).web_url.unwrap();
+        assert_eq!(
+            url,
+            "https://contoso.sharepoint.com/sites/M/Shared%20Documents/A%3F/O%27Brien%20%231%20%25.txt"
+        );
+        let parsed = url::Url::parse(&url).unwrap();
+        assert_eq!(parsed.fragment(), None);
+        assert_eq!(parsed.query(), None);
     }
 }

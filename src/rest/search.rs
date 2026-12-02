@@ -34,10 +34,8 @@ pub(crate) async fn search(
         None => build_url(client, drive, folder, query)?,
     };
     let page = search_page(client, &url).await?;
-    let library_prefix = format!(
-        "{}/",
-        client.public_url(drive.root_folder.as_deref().unwrap_or(""))
-    );
+    let library_root = drive.root_folder.as_deref().unwrap_or("");
+    let library_prefix = format!("{}/", client.public_url(library_root));
     // KQL `path:` is a URL prefix match, so `/Projects` also matches
     // `/Projects 2024`; only rows below `<folder>/` are in scope.
     let folder_prefix = match folder.trim_matches('/') {
@@ -68,7 +66,10 @@ pub(crate) async fn search(
                 name,
                 size: r.get("Size").and_then(|s| s.parse().ok()),
                 etag: None,
-                web_url: Some(full),
+                // Search reports the path decoded; the link needs it encoded.
+                web_url: Some(
+                    client.item_url(&format!("{}/{in_lib}", library_root.trim_end_matches('/'))),
+                ),
                 created: None,
                 modified: r.get("LastModifiedTime").cloned().map(normalize_modified),
                 parent_reference: Some(ParentReference {

@@ -49,12 +49,17 @@ async fn find_searches_within_library() {
         .and(path("/_api/search/query"))
         .and(query_param("startrow", "0"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "PrimaryQueryResult": {"RelevantResults": {"TotalRows": 1, "RowCount": 1, "Table": {"Rows": [
+            "PrimaryQueryResult": {"RelevantResults": {"TotalRows": 2, "RowCount": 2, "Table": {"Rows": [
                 {"Cells": [
                     {"Key": "FileName", "Value": "budget.xlsx"},
                     {"Key": "Path", "Value": "https://contoso.sharepoint.com/sites/Marketing/Shared Documents/Fin/budget.xlsx"},
                     {"Key": "Size", "Value": "2048"},
                     {"Key": "UniqueId", "Value": "{B1}"}
+                ]},
+                {"Cells": [
+                    {"Key": "FileName", "Value": "budget #2.xlsx"},
+                    {"Key": "Path", "Value": "https://contoso.sharepoint.com/sites/Marketing/Shared Documents/Fin/budget #2.xlsx"},
+                    {"Key": "UniqueId", "Value": "{B2}"}
                 ]}
             ]}}}
         })))
@@ -77,11 +82,22 @@ async fn find_searches_within_library() {
         .stdout
         .clone();
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(v["total"], 1);
+    assert_eq!(v["total"], 2);
     assert_eq!(v["items"][0]["name"], "budget.xlsx");
     assert_eq!(v["items"][0]["path"], "/Fin/budget.xlsx");
     assert_eq!(v["items"][0]["size"], 2048);
     assert_eq!(v["items"][0]["id"], "B1");
+    // Search reports paths decoded; the links are encoded, so a `#` in a
+    // name is not taken for a fragment.
+    assert_eq!(
+        v["items"][0]["web_url"],
+        "https://contoso.sharepoint.com/sites/Marketing/Shared%20Documents/Fin/budget.xlsx"
+    );
+    assert_eq!(v["items"][1]["path"], "/Fin/budget #2.xlsx");
+    assert_eq!(
+        v["items"][1]["web_url"],
+        "https://contoso.sharepoint.com/sites/Marketing/Shared%20Documents/Fin/budget%20%232.xlsx"
+    );
 }
 
 const LIBRARY_REF: &str = "https://contoso.sharepoint.com/sites/Marketing/Documents";
