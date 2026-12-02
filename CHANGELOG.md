@@ -4,6 +4,27 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.1.6](https://github.com/rvben/sharepoint-cli/compare/v0.1.5...v0.1.6) - 2026-12-02
+
+### Added
+
+- add an interactive browser (sharepoint tui) ([6e50547](https://github.com/rvben/sharepoint-cli/commit/6e50547b8dea9fb2d42ca4101609b39359752014))
+
+### Fixed
+
+- **pagination**: resume a page token only for the listing that issued it ([23b0c5f](https://github.com/rvben/sharepoint-cli/commit/23b0c5fd0f0338220acf086abdaa892d455997a6))
+- **files**: accept the tenant's root site URL as a site reference ([5f2aa65](https://github.com/rvben/sharepoint-cli/commit/5f2aa65f2a1cc1ae3c29b695e713faf35647a40c))
+- **files**: remove the directories a failed download created ([641c2ea](https://github.com/rvben/sharepoint-cli/commit/641c2ea5b8e042397baea4d3a675765e9f7fb3b4))
+- **files**: open a library view URL at the folder it names ([724cc20](https://github.com/rvben/sharepoint-cli/commit/724cc2092d003d1da76a49e79da60c5c2a5fd7ea))
+- **files**: find a library by the name in its URL as well as its title ([cfc0e7f](https://github.com/rvben/sharepoint-cli/commit/cfc0e7f51b74e3cc3c0eef1d3e05c1044272059a))
+- **rest**: percent-encode the path in item web URLs ([246b951](https://github.com/rvben/sharepoint-cli/commit/246b951978e32fe8f2195179750348bee3dd39b9))
+- **files**: report an unknown size as null, not 0 ([e6f7d5b](https://github.com/rvben/sharepoint-cli/commit/e6f7d5b95b0124602dd5d12a09c017a69f35de2f))
+- **auth**: reject a token lifetime no timestamp can hold ([7c27457](https://github.com/rvben/sharepoint-cli/commit/7c274570c12c3265a6d347002b0b12188204de54))
+- **output**: keep the exit code when an error cannot be written ([00b0c12](https://github.com/rvben/sharepoint-cli/commit/00b0c124bd460774c7d4224c112ba51404e5cb66))
+- keep pre-authenticated download URLs out of error messages ([7962a55](https://github.com/rvben/sharepoint-cli/commit/7962a55119a304d2235e27f757a0be865c6a8019))
+- **files**: report decoded item paths, and no path when it is unknown ([4bf85d3](https://github.com/rvben/sharepoint-cli/commit/4bf85d3fae37fbcc24281baef4ea43e575e38f65))
+- **auth**: keep token refresh going when the caller that started it is cancelled ([60a5386](https://github.com/rvben/sharepoint-cli/commit/60a5386ac9ec1e5e0c97472cf3a53b12609c0d95))
+
 ## [0.1.5](https://github.com/rvben/sharepoint-cli/compare/v0.1.4...v0.1.5) - 2026-12-02
 
 ### Added
