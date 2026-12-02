@@ -1737,6 +1737,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "socket2",
  "tempfile",
  "terminal_size",
  "tokio",

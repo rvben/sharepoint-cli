@@ -168,39 +168,46 @@ impl ProfileDir {
     }
 }
 
-/// Chromium marks a profile in use with a `SingletonLock` symlink naming
-/// `<host>-<pid>`, and treats it as held unless it names this host and a
-/// process that no longer runs; such a stale lock it clears on start.
+/// Chromium marks a profile in use with a `SingletonLock` symlink and listens
+/// on `SingletonSocket` (a symlink to a socket in a temporary directory) while
+/// it runs; a second browser started on the profile connects there and hands
+/// its window over. A lock whose socket does not answer is left by a browser
+/// that crashed, and Chromium clears it on start. The process id and host the
+/// lock names are not consulted: the process id may have been reused, and a
+/// renamed host would strand the profile.
 #[cfg(unix)]
 fn profile_lock_held(dir: &Path) -> bool {
-    let Ok(target) = std::fs::read_link(dir.join("SingletonLock")) else {
+    if std::fs::symlink_metadata(dir.join("SingletonLock")).is_err() {
         return false;
-    };
-    let target = target.to_string_lossy();
-    let Some((host, pid)) = target.rsplit_once('-') else {
-        return false;
-    };
-    let Some(pid) = pid.parse::<libc::pid_t>().ok().filter(|&pid| pid > 0) else {
-        return false;
-    };
-    if local_hostname().is_some_and(|local| local != host) {
-        return true;
     }
-    // SAFETY: kill with signal 0 only checks that the process exists.
-    let alive = unsafe { libc::kill(pid, 0) } == 0;
-    alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    let socket = dir.join("SingletonSocket");
+    // The link's target is short; the path through the profile directory may
+    // exceed the length a socket address allows.
+    let socket = std::fs::read_link(&socket).unwrap_or(socket);
+    socket_answers(&socket)
 }
 
+/// Whether a listener accepts connections at `path`. The connect does not
+/// block: a browser that stopped accepting lets the socket's backlog fill up,
+/// and on Linux a blocking connect then waits for a free slot forever. Linux
+/// reports the full backlog as "would block", which still means a live
+/// listener holds the socket.
 #[cfg(unix)]
-fn local_hostname() -> Option<String> {
-    let mut buf = [0u8; 256];
-    // SAFETY: the buffer is valid for its whole length, and gethostname
-    // writes at most that many bytes.
-    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
-        return None;
+fn socket_answers(path: &Path) -> bool {
+    use socket2::{Domain, SockAddr, Socket, Type};
+    let Ok(address) = SockAddr::unix(path) else {
+        return false;
+    };
+    let Ok(socket) = Socket::new(Domain::UNIX, Type::STREAM, None) else {
+        return false;
+    };
+    if socket.set_nonblocking(true).is_err() {
+        return false;
     }
-    let end = buf.iter().position(|&b| b == 0)?;
-    String::from_utf8(buf[..end].to_vec()).ok()
+    match socket.connect(&address) {
+        Ok(()) => true,
+        Err(error) => error.kind() == std::io::ErrorKind::WouldBlock,
+    }
 }
 
 /// Chromium on Windows holds `lockfile` open with delete-on-close, so it

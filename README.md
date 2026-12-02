@@ -293,7 +293,8 @@ sharepoint auth login    # later: no prompts while the Microsoft session lasts
   `SHAREPOINT_BROWSER`). Chrome and Edge encrypt cookies differently, so a
   profile written by one is not signed in for the other.
 - Only one browser can use a profile at a time. If another window has it
-  open, `auth login` says so; close that window and try again.
+  open, `auth login` says so before starting a browser; close that window and
+  try again. A lock left behind by a browser that crashed is ignored.
 
 ## License
 

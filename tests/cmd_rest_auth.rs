@@ -221,13 +221,40 @@ fn local_hostname() -> String {
     String::from_utf8(buf[..end].to_vec()).unwrap()
 }
 
-/// Runs `auth login` on a kept profile whose `SingletonLock` names `lock`.
+/// A socket that answers, as a running browser's `SingletonSocket` does, in a
+/// directory of its own under the temporary directory, where Chromium also
+/// puts it.
 #[cfg(unix)]
-async fn login_with_profile_lock(lock: &str) -> assert_cmd::assert::Assert {
+struct AnsweringSocket {
+    path: std::path::PathBuf,
+    _listener: std::os::unix::net::UnixListener,
+    _dir: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+fn answering_socket() -> AnsweringSocket {
+    let dir = tempfile::Builder::new().prefix("sock").tempdir().unwrap();
+    let path = dir.path().join("SingletonSocket");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    AnsweringSocket {
+        path,
+        _listener: listener,
+        _dir: dir,
+    }
+}
+
+/// Runs `auth login` on a kept profile whose `SingletonLock` names `lock` and
+/// whose `SingletonSocket` links to `socket`.
+#[cfg(unix)]
+async fn login_with_profile_lock(
+    lock: &str,
+    socket: &std::path::Path,
+) -> assert_cmd::assert::Assert {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
     let profile = private_dir(dir.path(), "sso-profile");
     std::os::unix::fs::symlink(lock, profile.join("SingletonLock")).unwrap();
+    std::os::unix::fs::symlink(socket, profile.join("SingletonSocket")).unwrap();
     let assert = sharepoint(&server, dir.path())
         .env("SHAREPOINT_BROWSER", exiting_browser(dir.path()))
         .env("SHAREPOINT_BROWSER_PROFILE", &profile)
@@ -242,8 +269,9 @@ async fn login_with_profile_lock(lock: &str) -> assert_cmd::assert::Assert {
 /// the CLI refuses before launching one.
 #[cfg(unix)]
 #[tokio::test]
-async fn login_refuses_profile_locked_from_another_host() {
-    let assert = login_with_profile_lock("otherhost-4242").await;
+async fn login_refuses_profile_held_by_running_browser() {
+    let socket = answering_socket();
+    let assert = login_with_profile_lock("somehost-4242", &socket.path).await;
     // No "Opening ..." prompt: the browser is never started.
     assert.code(3).stderr(
         predicates::str::contains("is in use by another browser window")
@@ -251,35 +279,71 @@ async fn login_refuses_profile_locked_from_another_host() {
     );
 }
 
+/// A browser that stops accepting connections on its socket lets the socket's
+/// backlog fill up, and on Linux a blocking connect then waits for a free slot
+/// forever. Login checks the profile without waiting, and on Linux, which
+/// reports the full backlog, refuses it as held.
 #[cfg(unix)]
 #[tokio::test]
-async fn login_refuses_profile_locked_by_running_process() {
-    let lock = format!("{}-{}", local_hostname(), std::process::id());
-    let assert = login_with_profile_lock(&lock).await;
-    // No "Opening ..." prompt: the browser is never started.
-    assert.code(3).stderr(
-        predicates::str::contains("is in use by another browser window")
-            .and(predicates::str::contains("Opening").not()),
-    );
+async fn login_checks_profile_with_full_socket_backlog_without_waiting() {
+    use socket2::{Domain, SockAddr, Socket, Type};
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = private_dir(dir.path(), "sso-profile");
+    let sockets = tempfile::Builder::new().prefix("sock").tempdir().unwrap();
+    let path = sockets.path().join("SingletonSocket");
+    let address = SockAddr::unix(&path).unwrap();
+    let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+    listener.bind(&address).unwrap();
+    listener.listen(1).unwrap();
+    let mut queued = Vec::new();
+    loop {
+        let socket = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        if socket.connect(&address).is_err() {
+            break;
+        }
+        queued.push(socket);
+        assert!(queued.len() < 100, "the backlog never filled");
+    }
+    std::os::unix::fs::symlink(&path, profile.join("SingletonSocket")).unwrap();
+    std::os::unix::fs::symlink("somehost-4242", profile.join("SingletonLock")).unwrap();
+    let assert = sharepoint(&server, dir.path())
+        .env("SHAREPOINT_BROWSER", exiting_browser(dir.path()))
+        .env("SHAREPOINT_BROWSER_PROFILE", &profile)
+        .args(["--output", "json", "auth", "login"])
+        .timeout(std::time::Duration::from_secs(10))
+        .assert()
+        .code(3);
+    if cfg!(target_os = "linux") {
+        assert.stderr(
+            predicates::str::contains("is in use by another browser window")
+                .and(predicates::str::contains("Opening").not()),
+        );
+    }
+    drop(listener);
 }
 
-/// A lock naming this host and a process that no longer runs is left by a
-/// browser that crashed; Chromium clears it, so login goes ahead.
+/// A lock whose socket does not answer is left by a browser that crashed,
+/// whatever process and host it names: the process id may since belong to
+/// another program, and the host may have been renamed. Chromium clears such
+/// a lock, so login goes ahead.
 #[cfg(unix)]
 #[tokio::test]
 async fn login_ignores_stale_profile_lock() {
-    let mut exited = std::process::Command::new("true").spawn().unwrap();
-    let pid = exited.id();
-    exited.wait().unwrap();
-    let lock = format!("{}-{pid}", local_hostname());
-    let assert = login_with_profile_lock(&lock).await;
-    assert.code(3).stderr(
-        predicates::str::contains("Opening")
-            .and(predicates::str::contains(
-                "before its DevTools endpoint started",
-            ))
-            .and(predicates::str::contains("in use").not()),
-    );
+    // A live process on this host: the test itself.
+    let this_process = format!("{}-{}", local_hostname(), std::process::id());
+    let gone = tempfile::tempdir().unwrap();
+    for lock in [this_process.as_str(), "renamed-host-4242"] {
+        let assert = login_with_profile_lock(lock, &gone.path().join("SingletonSocket")).await;
+        assert.code(3).stderr(
+            predicates::str::contains("Opening")
+                .and(predicates::str::contains(
+                    "before its DevTools endpoint started",
+                ))
+                .and(predicates::str::contains("in use").not()),
+        );
+    }
 }
 
 /// A stand-in browser that writes a fresh `DevToolsActivePort` (naming a port
@@ -337,12 +401,17 @@ async fn login_reports_profile_taken_while_its_browser_starts() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
     let profile = private_dir(dir.path(), "sso-profile");
+    let socket = answering_socket();
     let browser = dir.path().join("fake-browser");
     std::fs::write(
         &browser,
-        "#!/bin/sh\n\
-         for a; do case $a in --user-data-dir=*) d=${a#--user-data-dir=};; esac; done\n\
-         ln -s otherhost-4242 \"$d/SingletonLock\"\n",
+        format!(
+            "#!/bin/sh\n\
+             for a; do case $a in --user-data-dir=*) d=${{a#--user-data-dir=}};; esac; done\n\
+             ln -s '{}' \"$d/SingletonSocket\"\n\
+             ln -s somehost-4242 \"$d/SingletonLock\"\n",
+            socket.path.display()
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
