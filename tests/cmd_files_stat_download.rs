@@ -3,7 +3,7 @@ mod support;
 use chrono::{Duration, Utc};
 use predicates::str::contains;
 use sharepoint_cli::auth::token_cache::{Account, CacheEntry, cache_key, upsert};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, query_param_contains};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn seed_cache(dir: &std::path::Path) {
@@ -116,4 +116,106 @@ async fn files_download_writes_stdout_with_dash() {
         .assert()
         .success()
         .stdout(predicates::ord::eq(b"hello world".as_ref()));
+}
+
+/// Graph metadata can leave out `parentReference.path`. The item's place is
+/// still known from the request: `stat` names the item it was asked for and
+/// `ls` lists the folder it was asked for.
+#[tokio::test]
+async fn paths_come_from_the_request_when_graph_omits_the_parent() {
+    let server = MockServer::start().await;
+    baseline_mocks(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/drives/D1/root:/Plans/Q4%20plan.pptx"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "I1", "name": "Q4 plan.pptx", "size": 100,
+            "parentReference": {"driveId": "D1"},
+            "file": {}
+        })))
+        .mount(&server)
+        .await;
+    // SharePoint accepts any case; the parent Graph reports is the real one.
+    Mock::given(method("GET"))
+        .and(path("/drives/D1/root:/plans/q4%20plan.pptx"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "I1", "name": "Q4 plan.pptx", "size": 100,
+            "parentReference": {"driveId": "D1", "path": "/drives/D1/root:/Plans"},
+            "file": {}
+        })))
+        .mount(&server)
+        .await;
+    // The library root names itself "root"; Graph marks it only when asked.
+    Mock::given(method("GET"))
+        .and(path("/drives/D1/root"))
+        .and(query_param_contains("$select", ",root,"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "R", "name": "root", "root": {}, "folder": {}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/drives/D1/root/children"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "value": [
+                {"id": "F1", "name": "Plans", "folder": {}},
+                {"id": "I0", "name": "top.txt", "size": 1, "file": {}}
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/drives/D1/root:/Plans:/children"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "value": [{"id": "I1", "name": "Q4 plan.pptx", "size": 100, "file": {}}]
+        })))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    seed_cache(dir.path());
+    let run = |args: &[&str]| -> serde_json::Value {
+        let out = support::isolated_command(dir.path())
+            .env("XDG_CACHE_HOME", dir.path())
+            .env("SHAREPOINT_TENANT_ID", "contoso")
+            .env("SHAREPOINT_CLIENT_ID", "client-1")
+            .env("SHAREPOINT_ACCESS_TOKEN", "FAKE")
+            .env("MICROSOFT_GRAPH_ENDPOINT", server.uri())
+            .args(["--output", "json", "files"])
+            .args(args)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&out).unwrap()
+    };
+    const LIBRARY: &str = "https://contoso.sharepoint.com/sites/Marketing/Documents";
+
+    let stat = run(&["stat", &format!("{LIBRARY}/Plans/Q4%20plan.pptx")]);
+    assert_eq!(stat["path"], "/Plans/Q4 plan.pptx", "{stat}");
+    let stat = run(&["stat", &format!("{LIBRARY}/plans/q4%20plan.pptx")]);
+    assert_eq!(stat["path"], "/Plans/Q4 plan.pptx", "{stat}");
+
+    let stat = run(&["stat", LIBRARY]);
+    assert_eq!(stat["path"], "/", "{stat}");
+
+    let ls = run(&["ls", &format!("{LIBRARY}/Plans")]);
+    assert_eq!(ls["items"][0]["path"], "/Plans/Q4 plan.pptx", "{ls}");
+
+    let root = run(&["ls", LIBRARY]);
+    assert_eq!(root["items"][0]["path"], "/Plans", "{root}");
+    assert_eq!(root["items"][1]["path"], "/top.txt", "{root}");
+
+    let tree = run(&["ls", "--recursive", LIBRARY]);
+    let paths: Vec<&str> = tree["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["path"].as_str().unwrap_or("null"))
+        .collect();
+    assert_eq!(
+        paths,
+        ["/Plans", "/top.txt", "/Plans/Q4 plan.pptx"],
+        "{tree}"
+    );
 }

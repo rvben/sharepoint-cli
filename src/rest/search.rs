@@ -73,9 +73,11 @@ pub(crate) async fn search(
                 modified: r.get("LastModifiedTime").cloned().map(normalize_modified),
                 parent_reference: Some(ParentReference {
                     path: format!("rest:{parent}"),
+                    drive_id: None,
                 }),
                 folder: None,
                 file: Some(File::default()),
+                root: None,
                 download_url: None,
             })
         })

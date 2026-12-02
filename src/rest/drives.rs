@@ -8,7 +8,9 @@ use serde::{Deserialize, Deserializer};
 
 use super::{RestClient, odata_path_literal};
 use crate::error::{CliError, Result};
-use crate::graph::drives::{Drive, DriveItem, File, Folder, ListChildrenResult, ParentReference};
+use crate::graph::drives::{
+    Drive, DriveItem, File, Folder, ListChildrenResult, ParentReference, Root,
+};
 use crate::graph::sites::Site;
 
 #[derive(Deserialize)]
@@ -168,10 +170,15 @@ fn is_library_forms_folder(drive: &Drive, f: &RestFolder) -> bool {
 fn parent_ref(drive: &Drive, server_relative_url: &str) -> Option<ParentReference> {
     Some(ParentReference {
         path: format!("rest:{}", parent_in_library(drive, server_relative_url)),
+        drive_id: None,
     })
 }
 
 fn folder_item(client: &RestClient, drive: &Drive, f: RestFolder) -> DriveItem {
+    let is_root = drive.root_folder.as_deref().is_some_and(|root| {
+        root.trim_end_matches('/')
+            .eq_ignore_ascii_case(f.server_relative_url.trim_end_matches('/'))
+    });
     DriveItem {
         parent_reference: parent_ref(drive, &f.server_relative_url),
         web_url: Some(client.public_url(&f.server_relative_url)),
@@ -183,6 +190,7 @@ fn folder_item(client: &RestClient, drive: &Drive, f: RestFolder) -> DriveItem {
         modified: f.time_last_modified,
         folder: Some(Folder {}),
         file: None,
+        root: is_root.then_some(Root {}),
         download_url: None,
     }
 }
@@ -199,6 +207,7 @@ fn file_item(client: &RestClient, drive: &Drive, f: RestFile) -> DriveItem {
         modified: f.time_last_modified,
         folder: None,
         file: Some(File::default()),
+        root: None,
         download_url: None,
     }
 }

@@ -227,6 +227,75 @@ async fn files_find_searches_the_referenced_folder() {
     // without a parent path stays within the server-side scope.
     assert_eq!(names, ["in.docx", "deep.docx", "unplaced.docx"]);
     assert_eq!(v["total"], 3);
+    // Graph percent-encodes parent paths; the reported path is plain text,
+    // and a result without a parent path has no known path at all.
+    let paths: Vec<_> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["path"].clone())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            serde_json::json!("/Projects/Q4 Plans/in.docx"),
+            serde_json::json!("/projects/Q4 Plans/Sub/deep.docx"),
+            serde_json::Value::Null,
+        ]
+    );
+}
+
+/// A drive-scoped search can return items from another drive. Their parent
+/// paths are relative to that drive, so they are dropped rather than reported
+/// (and downloaded) as if they were in the searched one.
+#[tokio::test]
+async fn files_find_drops_results_from_another_drive() {
+    let server = MockServer::start().await;
+    baseline_mocks(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/drives/D1/root/search(q='%2A')"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "value": [
+                {"id": "F1", "name": "here.docx", "file": {},
+                 "parentReference": {"driveId": "D1", "path": "/drives/D1/root:"}},
+                {"id": "F2", "name": "there.docx", "file": {},
+                 "parentReference": {"path": "/drives/D2/root:"}},
+                {"id": "F3", "name": "elsewhere.docx", "file": {},
+                 "parentReference": {"driveId": "D2"}},
+                {"id": "F4", "name": "unplaced.docx", "file": {}}
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    seed_cache(dir.path());
+    let v = graph_find(
+        &server,
+        dir.path(),
+        &[
+            "https://contoso.sharepoint.com/sites/Marketing/Documents",
+            "--name",
+            "*",
+        ],
+    );
+    let found: Vec<_> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (i["name"].clone(), i["path"].clone()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (
+                serde_json::json!("here.docx"),
+                serde_json::json!("/here.docx")
+            ),
+            (serde_json::json!("unplaced.docx"), serde_json::Value::Null),
+        ],
+        "{v}"
+    );
 }
 
 #[tokio::test]

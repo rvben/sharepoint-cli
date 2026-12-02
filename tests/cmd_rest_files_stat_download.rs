@@ -134,3 +134,48 @@ async fn stat_falls_back_to_folder_when_file_is_missing() {
     assert_eq!(v["kind"], "folder");
     assert_eq!(v["path"], "/Plans");
 }
+
+/// The library root is at `/` in the library, not at a folder named after
+/// the root folder's URL.
+#[tokio::test]
+async fn stat_of_the_library_root_reports_its_path_as_slash() {
+    let server = MockServer::start().await;
+    mount_web(&server).await;
+    mount_lists(&server).await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/sites/Marketing/_api/web/GetFileByServerRelativePath(decodedurl='/sites/Marketing/Shared%20Documents')",
+        ))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "error": {"code": "-2130575338", "message": {"value": "File Not Found."}}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/sites/Marketing/_api/web/GetFolderByServerRelativePath(decodedurl='/sites/Marketing/Shared%20Documents')",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "UniqueId": "R1", "Name": "Shared Documents",
+            "ServerRelativeUrl": "/sites/Marketing/Shared Documents"
+        })))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = sharepoint(&server, dir.path())
+        .args([
+            "--output",
+            "json",
+            "files",
+            "stat",
+            "https://contoso.sharepoint.com/sites/Marketing/Documents",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["kind"], "folder", "{v}");
+    assert_eq!(v["path"], "/", "{v}");
+}

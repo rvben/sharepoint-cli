@@ -38,6 +38,10 @@ pub(crate) struct DriveItem {
     pub(crate) folder: Option<Folder>,
     #[serde(default)]
     pub(crate) file: Option<File>,
+    /// Present on the top-most item of a drive (the library root), whose
+    /// path is `/` whatever its name.
+    #[serde(default)]
+    pub(crate) root: Option<Root>,
     /// Pre-authenticated short-lived URL — only populated by `/driveItem`
     /// `?select=...&expand=...` when explicitly requested. We never include
     /// it in canonical_json() output unless the caller asks for `stat`.
@@ -49,7 +53,27 @@ pub(crate) struct DriveItem {
 pub(crate) struct ParentReference {
     #[serde(rename = "path", default)]
     pub(crate) path: String,
+    /// The drive the parent is in, when Graph reports it.
+    #[serde(rename = "driveId", default)]
+    pub(crate) drive_id: Option<String>,
 }
+
+impl ParentReference {
+    /// Whether the parent is known to be in a drive other than `drive_id`,
+    /// by the drive id Graph reports or the one in a `/drives/{id}/…` path.
+    pub(crate) fn in_other_drive(&self, drive_id: &str) -> bool {
+        if self.drive_id.as_deref().is_some_and(|id| id != drive_id) {
+            return true;
+        }
+        self.path
+            .strip_prefix("/drives/")
+            .and_then(|rest| rest.split(['/', ':']).next())
+            .is_some_and(|id| crate::reference::percent_decode(id) != drive_id)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct Root {}
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct Folder {}
@@ -109,9 +133,36 @@ pub(crate) async fn get_item_with_download_url(
         let encoded = encode_path_segments(trimmed);
         format!("/drives/{drive_id}/root:/{encoded}")
     };
-    let select = "id,name,size,eTag,webUrl,createdDateTime,lastModifiedDateTime,parentReference,folder,file,@microsoft.graph.downloadUrl";
+    let select = "id,name,size,eTag,webUrl,createdDateTime,lastModifiedDateTime,parentReference,folder,file,root,@microsoft.graph.downloadUrl";
     let api = format!("{api_base}?$select={select}");
-    graph.get_json(&api).await
+    let mut item: DriveItem = graph.get_json(&api).await?;
+    if !(path.is_empty() || path == "/") {
+        let parent = path
+            .trim_end_matches('/')
+            .rsplit_once('/')
+            .map_or("", |(p, _)| p);
+        place_in_folder(&mut item, drive_id, parent);
+    }
+    Ok(item)
+}
+
+/// Record that `item` sits in `folder` when Graph left out its parent path:
+/// an item fetched by path, or listed as a folder's child, is known to be
+/// there. Without this, `known_full_path` would report its place unknown.
+fn place_in_folder(item: &mut DriveItem, drive_id: &str, folder: &str) {
+    if known_full_path(item, drive_id).is_some() {
+        return;
+    }
+    let folder = folder.trim_matches('/');
+    let path = if folder.is_empty() {
+        format!("/drives/{drive_id}/root:")
+    } else {
+        format!("/drives/{drive_id}/root:/{}", encode_path_segments(folder))
+    };
+    item.parent_reference = Some(ParentReference {
+        path,
+        drive_id: Some(drive_id.to_string()),
+    });
 }
 
 pub(crate) struct ListChildrenResult {
@@ -149,7 +200,10 @@ pub(crate) async fn list_children(
     // Resolve to a full absolute URL so the cursor stored in `fetched_url`
     // is always a complete URL (required by the host-validation check on decode).
     let absolute_url = graph.url(&api).await;
-    let page: PagedResponse<DriveItem> = graph.get_json(&absolute_url).await?;
+    let mut page: PagedResponse<DriveItem> = graph.get_json(&absolute_url).await?;
+    for item in &mut page.value {
+        place_in_folder(item, drive_id, path);
+    }
     Ok(ListChildrenResult {
         items: page.value,
         next_url: page.next_link,
@@ -207,7 +261,7 @@ pub(crate) fn canonical_json(
     } else {
         "file"
     };
-    let path = derive_full_path(item);
+    let path = known_full_path(item, &drive.id);
 
     let mut hash = serde_json::Map::new();
     if let Some(file) = &item.file {
@@ -222,7 +276,12 @@ pub(crate) fn canonical_json(
     let mut map = serde_json::Map::new();
     map.insert("id".into(), serde_json::Value::String(item.id.clone()));
     map.insert("name".into(), serde_json::Value::String(item.name.clone()));
-    map.insert("path".into(), serde_json::Value::String(path));
+    // Some search results carry no parent path, or one in another drive:
+    // report the path as unknown rather than placing the item in this one.
+    map.insert(
+        "path".into(),
+        path.map_or(serde_json::Value::Null, serde_json::Value::String),
+    );
     map.insert(
         "site".into(),
         serde_json::json!({
@@ -255,19 +314,33 @@ pub(crate) fn canonical_json(
     serde_json::Value::Object(map)
 }
 
-fn derive_full_path(item: &DriveItem) -> String {
-    let parent = item
-        .parent_reference
-        .as_ref()
-        .map(|p| p.path.as_str())
-        .unwrap_or("");
-    // Graph parent path looks like "/drives/{id}/root:/Folder/Sub". Strip prefix.
-    let suffix = parent.split_once(":/").map(|(_, b)| b).unwrap_or("");
-    if suffix.is_empty() {
+/// The item's path in the drive `drive_id`, or `None` when its
+/// `parentReference` carries no path (as some search results do) or places
+/// it in another drive. The drive's root item is at `/`.
+///
+/// A Graph parent path looks like `/drives/{id}/root:/Folder/Sub%20Dir` and is
+/// percent-encoded; the REST backend writes `rest:/Folder/Sub Dir` in plain
+/// text, so only the Graph form is decoded.
+pub(crate) fn known_full_path(item: &DriveItem, drive_id: &str) -> Option<String> {
+    if item.root.is_some() {
+        return Some("/".into());
+    }
+    let parent = item.parent_reference.as_ref()?;
+    if parent.in_other_drive(drive_id) {
+        return None;
+    }
+    let (prefix, suffix) = parent.path.split_once(':')?;
+    let suffix = suffix.trim_matches('/');
+    let suffix = if prefix == "rest" {
+        suffix.to_string()
+    } else {
+        crate::reference::percent_decode(suffix)
+    };
+    Some(if suffix.is_empty() {
         format!("/{}", item.name)
     } else {
         format!("/{}/{}", suffix, item.name)
-    }
+    })
 }
 
 /// Percent-encodes each path segment using the RFC 3986 unreserved character
@@ -325,6 +398,7 @@ mod tests {
             modified: Some("2025-02-01T00:00:00Z".into()),
             parent_reference: Some(ParentReference {
                 path: "/drives/D1/root:/Folder".into(),
+                drive_id: Some("D1".into()),
             }),
             folder: None,
             file: Some(File {
@@ -333,6 +407,7 @@ mod tests {
                     sha1: Some("S1".into()),
                 },
             }),
+            root: None,
             download_url: None,
         };
         let v = canonical_json(&item, &fake_site(), &fake_drive(), false);
@@ -356,12 +431,92 @@ mod tests {
             parent_reference: None,
             folder: None,
             file: Some(File::default()),
+            root: None,
             download_url: Some("https://short-lived".into()),
         };
         let with = canonical_json(&item, &fake_site(), &fake_drive(), true);
         assert_eq!(with["download_url"], "https://short-lived");
         let without = canonical_json(&item, &fake_site(), &fake_drive(), false);
         assert!(without.get("download_url").is_none());
+        assert!(without["path"].is_null(), "unknown parent: {without}");
+    }
+
+    fn with_parent(name: &str, parent: Option<&str>) -> DriveItem {
+        DriveItem {
+            id: "I1".into(),
+            name: name.into(),
+            size: 0,
+            etag: None,
+            web_url: None,
+            created: None,
+            modified: None,
+            parent_reference: parent.map(|path| ParentReference {
+                path: path.into(),
+                drive_id: None,
+            }),
+            folder: None,
+            file: Some(File::default()),
+            root: None,
+            download_url: None,
+        }
+    }
+
+    #[test]
+    fn graph_parent_paths_are_percent_decoded() {
+        let item = with_parent(
+            "deep.docx",
+            Some("/drives/D1/root:/Q4%20Plans/50%25%20done"),
+        );
+        assert_eq!(
+            known_full_path(&item, "D1").as_deref(),
+            Some("/Q4 Plans/50% done/deep.docx")
+        );
+    }
+
+    #[test]
+    fn rest_parent_paths_are_taken_literally() {
+        let item = with_parent("f.txt", Some("rest:/Literal%20Name"));
+        assert_eq!(
+            known_full_path(&item, "D1").as_deref(),
+            Some("/Literal%20Name/f.txt")
+        );
+    }
+
+    #[test]
+    fn root_parents_are_known_and_missing_parents_are_not() {
+        assert_eq!(
+            known_full_path(&with_parent("x", Some("/drives/D1/root:")), "D1").as_deref(),
+            Some("/x")
+        );
+        assert_eq!(
+            known_full_path(&with_parent("x", Some("rest:")), "D1").as_deref(),
+            Some("/x")
+        );
+        assert_eq!(known_full_path(&with_parent("x", None), "D1"), None);
+        assert_eq!(known_full_path(&with_parent("x", Some("")), "D1"), None);
+    }
+
+    #[test]
+    fn a_parent_in_another_drive_leaves_the_path_unknown() {
+        let mut item = with_parent("x", Some("/drives/D2/root:/Plans"));
+        assert_eq!(known_full_path(&item, "D1"), None);
+        assert_eq!(known_full_path(&item, "D2").as_deref(), Some("/Plans/x"));
+        // The drive id Graph reports alongside the path decides too.
+        item.parent_reference.as_mut().unwrap().drive_id = Some("D2".into());
+        assert_eq!(known_full_path(&item, "D1"), None);
+        let mut item = with_parent("x", Some("/drive/root:/Plans"));
+        assert_eq!(known_full_path(&item, "D1").as_deref(), Some("/Plans/x"));
+        item.parent_reference.as_mut().unwrap().drive_id = Some("D2".into());
+        assert_eq!(known_full_path(&item, "D1"), None);
+    }
+
+    #[test]
+    fn the_drive_root_is_at_slash() {
+        let item: DriveItem = serde_json::from_value(
+            serde_json::json!({"id": "R", "name": "root", "root": {}, "folder": {}}),
+        )
+        .unwrap();
+        assert_eq!(known_full_path(&item, "D1").as_deref(), Some("/"));
     }
 
     #[test]

@@ -38,7 +38,7 @@ pub(crate) async fn search(
     let items = page
         .value
         .into_iter()
-        .filter(|item| !known_outside(item, folder))
+        .filter(|item| !known_outside(item, drive_id, folder))
         .collect();
     Ok(SearchResult {
         items,
@@ -47,12 +47,20 @@ pub(crate) async fn search(
     })
 }
 
-/// Whether `item`'s parent path proves it lies outside `folder`.
+/// Whether `item`'s parent proves it lies outside `folder` of drive
+/// `drive_id`: in another drive, or in another folder of this one.
 ///
 /// The search request is already scoped to the folder; this check guards
 /// against the service widening that scope. Items whose `parentReference`
 /// carries no path cannot be placed, so they are left to the server's scope.
-fn known_outside(item: &DriveItem, folder: &str) -> bool {
+fn known_outside(item: &DriveItem, drive_id: &str, folder: &str) -> bool {
+    if item
+        .parent_reference
+        .as_ref()
+        .is_some_and(|p| p.in_other_drive(drive_id))
+    {
+        return true;
+    }
     let folder = folder.trim_matches('/');
     if folder.is_empty() {
         return false;
