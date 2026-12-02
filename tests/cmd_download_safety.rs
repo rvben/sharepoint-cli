@@ -92,16 +92,24 @@ async fn failed_new_download_leaves_no_destination_or_staging_file() {
             .mount(&server)
             .await;
         let root = tempfile::tempdir().unwrap();
-        let downloads = root.path().join("downloads");
-        let target = downloads.join("new.bin");
-        backend
-            .command(&server.uri(), root.path())
-            .args(["files", "download", FILE_REF, "--path"])
-            .arg(&target)
-            .assert()
-            .code(3);
+        // A directory created for the download goes again; one that was
+        // already there stays, empty.
+        let existing = root.path().join("existing");
+        std::fs::create_dir(&existing).unwrap();
+        for target in [
+            root.path().join("downloads/nested/new.bin"),
+            existing.join("new.bin"),
+        ] {
+            backend
+                .command(&server.uri(), root.path())
+                .args(["files", "download", FILE_REF, "--path"])
+                .arg(&target)
+                .assert()
+                .code(3);
+        }
+        assert!(!root.path().join("downloads").exists(), "{backend:?}");
         assert_eq!(
-            std::fs::read_dir(&downloads).unwrap().count(),
+            std::fs::read_dir(&existing).unwrap().count(),
             0,
             "{backend:?}"
         );

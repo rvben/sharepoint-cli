@@ -350,7 +350,7 @@ async fn download(
 ///
 /// The transfer is staged in a temporary file beside the destination and
 /// committed only once complete, so a failed or cancelled transfer leaves no
-/// partial file. Without `overwrite`, an existing destination (including one
+/// partial file, nor a directory created for it. Without `overwrite`, an existing destination (including one
 /// created while the transfer ran) is never replaced. `progress`, when given,
 /// counts the bytes written so far.
 pub(crate) async fn save_download(
@@ -369,10 +369,13 @@ pub(crate) async fn save_download(
         )));
     }
 
+    // Declared before the staged file so it is dropped after it: a failed or
+    // cancelled transfer then also removes the directories it created.
+    let mut created = CreatedDirs { dirs: Vec::new() };
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        tokio::fs::create_dir_all(parent).await.map_err(|e| {
+        created.create_all(parent).map_err(|e| {
             CliError::Other(format!("create directory '{}': {e}", parent.display()))
         })?;
     }
@@ -421,7 +424,83 @@ pub(crate) async fn save_download(
             CliError::Other(format!("save download to '{target}': {}", e.error))
         }
     })?;
+    created.keep();
     Ok(n)
+}
+
+/// The directories a download created for its destination, in the order it
+/// created them. Unless kept, dropping this removes them again, last first and
+/// only while each is empty and still the directory created, so a failed or
+/// cancelled transfer leaves no new directory behind and never removes
+/// anything else put there meanwhile.
+struct CreatedDirs {
+    dirs: Vec<(std::path::PathBuf, DirIdentity)>,
+}
+
+impl CreatedDirs {
+    /// Creates `dir` and any missing parents, recording each directory this
+    /// call created and nothing that already existed. Synchronous, so a
+    /// cancelled download can never have created a directory it has not
+    /// recorded.
+    fn create_all(&mut self, dir: &std::path::Path) -> std::io::Result<()> {
+        let mut prefix = std::path::PathBuf::new();
+        for part in dir.components() {
+            prefix.push(part);
+            match std::fs::create_dir(&prefix) {
+                // One whose identity cannot be read stays: nothing could tell
+                // it from a directory put in its place later.
+                Ok(()) => {
+                    if let Some(identity) = dir_identity(&prefix) {
+                        self.dirs.push((prefix.clone(), identity));
+                    }
+                }
+                Err(_) if prefix.is_dir() => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Keeps the directories: the download they were created for completed.
+    fn keep(mut self) {
+        self.dirs.clear();
+    }
+}
+
+impl Drop for CreatedDirs {
+    fn drop(&mut self) {
+        for (dir, identity) in self.dirs.iter().rev() {
+            // A directory moved away, and whatever now has its path, stay.
+            // Removal fails, leaving it and so its parents, on a directory
+            // that is no longer empty.
+            if dir_identity(dir).as_ref() == Some(identity) {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
+    }
+}
+
+/// What tells one directory from another put at the same path later.
+#[cfg(unix)]
+type DirIdentity = (u64, u64);
+#[cfg(not(unix))]
+type DirIdentity = std::time::SystemTime;
+
+/// The identity of the directory at `path` itself, not of a link's target;
+/// `None` when no directory is there or its identity cannot be read.
+fn dir_identity(path: &std::path::Path) -> Option<DirIdentity> {
+    let meta = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.is_dir())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        meta.created().ok()
+    }
 }
 
 /// Forwards writes to `inner` and adds each accepted byte count to `count`.
@@ -573,6 +652,83 @@ mod tests {
         writer.flush().await.unwrap();
         assert_eq!(writer.inner, b"hello world");
         assert_eq!(count.load(Ordering::Relaxed), 11);
+    }
+
+    /// Dropped unkept, only the directories it created go, and only while
+    /// empty; kept, they all stay.
+    #[test]
+    fn created_dirs_remove_only_what_they_created_while_empty() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("old")).unwrap();
+        let dir = root.path().join("old/new/deeper");
+        let create = || {
+            let mut created = CreatedDirs { dirs: Vec::new() };
+            created.create_all(&dir).unwrap();
+            assert!(dir.is_dir());
+            created
+        };
+
+        drop(create());
+        assert!(!root.path().join("old/new").exists());
+        assert!(root.path().join("old").is_dir());
+
+        let created = create();
+        std::fs::write(root.path().join("old/new/other.txt"), b"x").unwrap();
+        drop(created);
+        assert!(!dir.exists());
+        assert!(root.path().join("old/new/other.txt").is_file());
+        std::fs::remove_file(root.path().join("old/new/other.txt")).unwrap();
+
+        create().keep();
+        assert!(dir.is_dir());
+    }
+
+    /// A path that leaves a new directory again (`new/../old`) reaches one
+    /// that already existed; only the new one is the download's to remove.
+    #[test]
+    fn created_dirs_never_remove_a_directory_reached_through_dot_dot() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("old")).unwrap();
+        let mut created = CreatedDirs { dirs: Vec::new() };
+        created
+            .create_all(&root.path().join("new/../old/sub"))
+            .unwrap();
+        assert!(root.path().join("old/sub").is_dir());
+        drop(created);
+        assert!(!root.path().join("new").exists());
+        assert!(!root.path().join("old/sub").exists());
+        assert!(root.path().join("old").is_dir());
+    }
+
+    /// A directory moved away during the transfer is no longer at its path;
+    /// an empty one put in its place there is not the download's to remove.
+    #[test]
+    fn created_dirs_leave_a_directory_that_replaced_theirs() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("new");
+        let mut created = CreatedDirs { dirs: Vec::new() };
+        created.create_all(&dir.join("deeper")).unwrap();
+        std::fs::rename(&dir, root.path().join("moved")).unwrap();
+        std::fs::create_dir_all(dir.join("deeper")).unwrap();
+        drop(created);
+        assert!(dir.join("deeper").is_dir());
+        assert!(root.path().join("moved/deeper").is_dir());
+    }
+
+    /// A file in the way is an error, and what was created before it goes.
+    #[test]
+    fn created_dirs_stop_at_a_file_in_the_way() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), b"x").unwrap();
+        let mut created = CreatedDirs { dirs: Vec::new() };
+        assert!(
+            created
+                .create_all(&root.path().join("new/../file/sub"))
+                .is_err()
+        );
+        drop(created);
+        assert!(!root.path().join("new").exists());
+        assert!(root.path().join("file").is_file());
     }
 
     #[tokio::test]

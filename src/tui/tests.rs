@@ -2316,7 +2316,7 @@ fn never_shows_download_urls_or_control_characters() {
 }
 
 /// Leaving the browser mid-download drops the transfer, and with it the staged
-/// file: nothing partial is left beside the destination.
+/// file and the directories created for it: nothing is left behind.
 #[tokio::test]
 async fn a_dropped_download_leaves_nothing_behind() {
     use wiremock::matchers::{method, path};
@@ -2361,13 +2361,14 @@ async fn a_dropped_download_leaves_nothing_behind() {
             name: "big.bin".into(),
             size: Some(1024),
         },
-        out.path().join("big.bin"),
+        out.path().join("new/deeper/big.bin"),
     );
 
     // Wait until the transfer is staged and the request is in flight.
     let entries = || std::fs::read_dir(out.path()).unwrap().count();
+    let staged = || std::fs::read_dir(out.path().join("new/deeper")).map_or(0, |dir| dir.count());
     let started = std::time::Instant::now();
-    while entries() == 0 || server.received_requests().await.unwrap().is_empty() {
+    while staged() == 0 || server.received_requests().await.unwrap().is_empty() {
         assert!(started.elapsed() < Duration::from_secs(10), "never staged");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -2378,7 +2379,7 @@ async fn a_dropped_download_leaves_nothing_behind() {
     while entries() != 0 {
         assert!(
             started.elapsed() < Duration::from_secs(5),
-            "a partial file stayed behind"
+            "a partial file or a created directory stayed behind"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
