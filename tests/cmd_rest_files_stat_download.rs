@@ -169,6 +169,61 @@ async fn stat_falls_back_to_folder_when_file_is_missing() {
     assert_eq!(v["path"], "/Plans");
 }
 
+/// A library view link names its folder with `id`, or with `RootFolder` in a
+/// classic view; both open that folder, not the library root, and an empty
+/// `id` leaves `RootFolder` to name it.
+#[tokio::test]
+async fn a_library_view_link_opens_the_folder_it_names() {
+    let server = MockServer::start().await;
+    mount_web(&server).await;
+    mount_lists(&server).await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/sites/Marketing/_api/web/GetFileByServerRelativePath(decodedurl='/sites/Marketing/Shared%20Documents/Plans')",
+        ))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "error": {"code": "-2130575338", "message": {"value": "File Not Found."}}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/sites/Marketing/_api/web/GetFolderByServerRelativePath(decodedurl='/sites/Marketing/Shared%20Documents/Plans')",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "UniqueId": "F1", "Name": "Plans",
+            "ServerRelativeUrl": "/sites/Marketing/Shared Documents/Plans"
+        })))
+        .expect(3)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let view =
+        "https://contoso.sharepoint.com/sites/Marketing/Shared%20Documents/Forms/AllItems.aspx";
+    for query in [
+        "id=%2Fsites%2FMarketing%2FShared%20Documents%2FPlans",
+        "RootFolder=%2Fsites%2FMarketing%2FShared%20Documents%2FPlans&FolderCTID=0x0120",
+        "id=&RootFolder=%2Fsites%2FMarketing%2FShared%20Documents%2FPlans",
+    ] {
+        let out = sharepoint(&server, dir.path())
+            .args([
+                "--output",
+                "json",
+                "files",
+                "stat",
+                &format!("{view}?{query}"),
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["id"], "F1", "{query}: {v}");
+        assert_eq!(v["path"], "/Plans", "{query}: {v}");
+    }
+}
+
 /// The library root is at `/` in the library, not at a folder named after
 /// the root folder's URL.
 #[tokio::test]

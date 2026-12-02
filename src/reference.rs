@@ -2,7 +2,9 @@
 //! `ParsedRef { site, library, path }` without touching the network.
 //!
 //! Five input forms (tried in order):
-//!   1. Full SharePoint URL (incl. `Forms/AllItems.aspx?id=...`)
+//!   1. Full SharePoint URL (incl. `Forms/AllItems.aspx?id=...` or
+//!      `?RootFolder=...`, and a library view page, `Forms/<view>.aspx`, for
+//!      the library root)
 //!   2. `Site:Library/path`
 //!   3. `:Library/path` (uses default_site from profile)
 //!   4. Bare `Library/path` (only when default_site is set; resolved later)
@@ -79,6 +81,32 @@ fn normalize_path(p: &str) -> String {
     out
 }
 
+/// A library view page, `/Forms/<view>.aspx`: what the browser shows for a
+/// library's root when no `id` names a folder. SharePoint reserves `Forms` at
+/// the library root for these pages, so no item there has that name.
+fn is_view_page(path: &str) -> bool {
+    let mut parts = path.trim_start_matches('/').split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(forms), Some(page), None)
+            if forms.eq_ignore_ascii_case("forms")
+                && page.len() > ".aspx".len()
+                && page.to_ascii_lowercase().ends_with(".aspx")
+    )
+}
+
+/// Splits a server-relative path, `/sites/<name>/<rest>` (or `personal`,
+/// `teams`), into its site kind, site name and the rest; `None` for a path
+/// outside a site.
+fn site_parts(path: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = path.trim_start_matches('/').splitn(3, '/');
+    let kind = parts.next().unwrap_or("");
+    let site_name = parts.next().unwrap_or("");
+    let rest = parts.next().unwrap_or("");
+    (matches!(kind, "sites" | "personal" | "teams") && !site_name.is_empty())
+        .then_some((kind, site_name, rest))
+}
+
 fn parse_url(raw: &str) -> Result<ParsedRef> {
     let parsed =
         url::Url::parse(raw).map_err(|e| CliError::Input(format!("invalid URL '{raw}': {e}")))?;
@@ -93,50 +121,52 @@ fn parse_url(raw: &str) -> Result<ParsedRef> {
         )));
     }
 
-    // Browser copy: `.../sites/<name>/<Library>/Forms/AllItems.aspx?id=<encoded path>`.
-    if let Some(("id", value)) = parsed
-        .query_pairs()
-        .find(|(k, _)| k == "id")
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .as_ref()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-    {
-        // Url::query_pairs() already percent-decodes the value once. Decoding
-        // again would corrupt user-typed literal percent sequences.
-        let decoded = value.to_string();
-        // `decoded` looks like `/sites/Marketing/Shared Documents/2025/Q4/plan.pptx`.
-        // Strip the `/sites/<name>/` prefix to find library + path.
-        let trimmed = decoded.trim_start_matches('/');
-        let mut parts = trimmed.splitn(3, '/');
-        let kind = parts.next().unwrap_or(""); // "sites" or "personal"
-        let site_name = parts.next().unwrap_or("");
-        let rest = parts.next().unwrap_or("");
-        if (kind == "sites" || kind == "personal" || kind == "teams") && !site_name.is_empty() {
-            let site_url = format!("{}://{}/{}/{}", parsed.scheme(), host, kind, site_name);
-            let (library, path) = split_path_first(rest);
-            return Ok(ParsedRef {
-                site: SiteRef::Url(site_url),
-                library: if library.is_empty() {
-                    None
-                } else {
-                    Some(library)
-                },
-                library_in_url: true,
-                path: normalize_path(&path),
-            });
-        }
+    let path = percent_decode(parsed.path());
+    let site_path = site_parts(&path);
+    let on_view_page =
+        site_path.is_some_and(|(_, _, rest)| is_view_page(&split_path_first(rest).1));
+
+    // Browser copy: `.../sites/<name>/<Library>/Forms/AllItems.aspx?id=<encoded path>`,
+    // or `?RootFolder=<encoded path>` on a classic library view page. Either
+    // names the item by its server-relative path; a valid `id` wins when both
+    // are present. Elsewhere `RootFolder` is not the target, so the URL's own
+    // path stays the item.
+    let named = |key: &str| {
+        parsed
+            .query_pairs()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.into_owned())
+    };
+    let root_folder = named("RootFolder").filter(|_| on_view_page);
+    // Url::query_pairs() already percent-decodes the value once. Decoding
+    // again would corrupt user-typed literal percent sequences.
+    // A value looks like `/sites/Marketing/Shared Documents/2025/Q4/plan.pptx`.
+    let named_path = [named("id"), root_folder]
+        .into_iter()
+        .flatten()
+        .find(|value| site_parts(value).is_some());
+    if let Some((kind, site_name, rest)) = named_path.as_deref().and_then(site_parts) {
+        let site_url = format!("{}://{}/{}/{}", parsed.scheme(), host, kind, site_name);
+        let (library, path) = split_path_first(rest);
+        return Ok(ParsedRef {
+            site: SiteRef::Url(site_url),
+            library: if library.is_empty() {
+                None
+            } else {
+                Some(library)
+            },
+            library_in_url: true,
+            path: normalize_path(&path),
+        });
     }
 
     // Plain path form: `https://<host>/sites/<name>/<Library>/<path>`.
-    let path = percent_decode(parsed.path());
-    let trimmed = path.trim_start_matches('/');
-    let mut parts = trimmed.splitn(3, '/');
-    let kind = parts.next().unwrap_or("");
-    let site_name = parts.next().unwrap_or("");
-    let rest = parts.next().unwrap_or("");
-    if (kind == "sites" || kind == "personal" || kind == "teams") && !site_name.is_empty() {
+    if let Some((kind, site_name, rest)) = site_path {
         let site_url = format!("{}://{}/{}/{}", parsed.scheme(), host, kind, site_name);
-        let (library, sub) = split_path_first(rest);
+        let (library, mut sub) = split_path_first(rest);
+        if on_view_page {
+            sub = String::new();
+        }
         return Ok(ParsedRef {
             site: SiteRef::Url(site_url),
             library: if library.is_empty() {
@@ -268,6 +298,50 @@ mod tests {
         assert_eq!(r.path, "/2025/Q4.plan.pptx");
     }
 
+    /// A classic library view names its folder with `RootFolder`; `id`, the
+    /// newer key, names the item when a link carries both.
+    #[test]
+    fn a_classic_view_url_opens_the_folder_its_root_folder_names() {
+        let view =
+            "https://contoso.sharepoint.com/sites/Marketing/Shared%20Documents/Forms/AllItems.aspx";
+        let plans = "%2Fsites%2FMarketing%2FShared%20Documents%2FPlans";
+        for (query, path) in [
+            (format!("RootFolder={plans}&FolderCTID=0x0120"), "/Plans"),
+            (format!("rootfolder={plans}"), "/Plans"),
+            (format!("ID={plans}"), "/Plans"),
+            (
+                format!("RootFolder={plans}&id={plans}%2Fq1.txt"),
+                "/Plans/q1.txt",
+            ),
+            // An `id` that names no path leaves `RootFolder` to name the folder.
+            (format!("id=&RootFolder={plans}"), "/Plans"),
+            (format!("id=garbage&RootFolder={plans}"), "/Plans"),
+        ] {
+            let r = parse(&format!("{view}?{query}"), false).unwrap();
+            assert_eq!(
+                r.site,
+                SiteRef::Url("https://contoso.sharepoint.com/sites/Marketing".into()),
+                "{query}"
+            );
+            assert_eq!(r.library.as_deref(), Some("Shared Documents"), "{query}");
+            assert_eq!(r.path, path, "{query}");
+        }
+        // Only a view page shows the folder `RootFolder` names; on any other
+        // URL the URL's own path is the item.
+        for (url, path) in [
+            ("Shared%20Documents/file.bin", "/file.bin"),
+            (
+                "Shared%20Documents/Forms/Sub/AllItems.aspx",
+                "/Forms/Sub/AllItems.aspx",
+            ),
+            ("Shared%20Documents", ""),
+        ] {
+            let raw =
+                format!("https://contoso.sharepoint.com/sites/Marketing/{url}?RootFolder={plans}");
+            assert_eq!(parse(&raw, false).unwrap().path, path, "{url}");
+        }
+    }
+
     #[test]
     fn parses_onedrive_personal_url() {
         let r = parse(
@@ -285,6 +359,41 @@ mod tests {
     #[test]
     fn rejects_non_sharepoint_url() {
         assert!(parse("https://example.com/x", false).is_err());
+    }
+
+    /// A library's view page without an `id` is the library itself.
+    #[test]
+    fn a_library_view_url_names_the_library_root() {
+        for view in [
+            "Forms/AllItems.aspx?viewid=%7B1234%7D",
+            "Forms/AllItems.aspx",
+            "forms/MyView.ASPX?viewpath=x",
+        ] {
+            let raw =
+                format!("https://contoso.sharepoint.com/sites/Marketing/Shared%20Documents/{view}");
+            let r = parse(&raw, false).unwrap();
+            assert_eq!(
+                r.site,
+                SiteRef::Url("https://contoso.sharepoint.com/sites/Marketing".into()),
+                "{view}"
+            );
+            assert_eq!(r.library.as_deref(), Some("Shared Documents"), "{view}");
+            let root = "https://contoso.sharepoint.com/sites/Marketing/Shared%20Documents";
+            assert_eq!(r.path, parse(root, false).unwrap().path, "{view}");
+            assert!(r.library_in_url);
+        }
+        // Anything else under the library is an item path as before.
+        for (tail, path) in [
+            ("Forms/Sub/AllItems.aspx", "/Forms/Sub/AllItems.aspx"),
+            ("Forms/AllItems.aspx/more", "/Forms/AllItems.aspx/more"),
+            ("Reports/AllItems.aspx", "/Reports/AllItems.aspx"),
+            ("Forms/.aspx", "/Forms/.aspx"),
+            ("Forms", "/Forms"),
+        ] {
+            let raw =
+                format!("https://contoso.sharepoint.com/sites/Marketing/Shared%20Documents/{tail}");
+            assert_eq!(parse(&raw, false).unwrap().path, path, "{tail}");
+        }
     }
 
     #[test]
