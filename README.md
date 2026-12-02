@@ -100,6 +100,9 @@ sharepoint files stat   <site>:<library>/path/to/file
 sharepoint files download <site>:<library>/path/to/file --path ./out.bin
 sharepoint files find   <site>:<library>/ --name '*.pdf'
 sharepoint doctor
+
+# Browse and download interactively
+sharepoint tui
 ```
 
 For a headless or staged setup, provide the tenant and public-client application
@@ -115,6 +118,49 @@ sharepoint auth login
 Interactive setup reuses existing profile values as defaults. Non-interactive
 setup never reads prompts from piped stdin; missing values produce an actionable
 input error instead.
+
+## Interactive browser
+
+Run `sharepoint tui` in a terminal to browse sites, libraries, folders and
+files with the active profile, backend and sign-in. It starts at the default
+site's libraries, or at the site list when no default site is set. Give it a
+reference in any form `files` accepts to start somewhere else: a site opens
+its libraries, a library or folder opens its contents, and a file opens its
+folder with the file selected.
+
+```sh
+sharepoint tui
+sharepoint tui Marketing:Documents/Plans
+sharepoint tui 'https://contoso.sharepoint.com/sites/Marketing/Shared%20Documents/report.pdf'
+```
+
+At wider terminal sizes the details of the selected row appear beside the
+list: size, dates, path, web address and a reference the other commands
+accept.
+
+| Key | Action |
+|-----|--------|
+| `j` / `k`, arrows, `g` / `G` | Move through the list |
+| `Enter`, `Esc` | Open a site, library or folder (file details on a file), or go back |
+| `/` | Search sites, or files under the open folder |
+| `f`, `n`, `r`, `b` | Filter loaded rows, load more, refresh (after an error, retry what failed), back to sites |
+| `d` | Download the selected file |
+| `o` | Open the selected site or file in the browser |
+| `y` | Copy a reference for the selected row |
+| `?`, `q` | Show keyboard help (↑/↓ scroll it in a short terminal) or quit (while a download runs, `y` confirms) |
+
+Downloads ask for a destination, prefilled with the file name; a relative path
+is taken from the directory you started in and `~/` from your home directory.
+They never replace an existing file, and stage the transfer beside the
+destination so a cancelled download leaves nothing behind. `y` copies through
+the terminal's clipboard support (OSC 52) and also shows the whole reference
+in a panel you can select from (↑/↓ scroll it when it is taller than the
+terminal), since some terminals ignore it. Where the panel wraps it, `p` prints
+it on a line of its own outside the browser, where a selection takes it whole;
+any key returns. A search result the service returns without its
+folder opens in the browser but cannot be downloaded or referenced. The browser
+only reads from SharePoint and requires a terminal, with no JSON output; scripts
+should use the regular commands.
 
 ## Output
 

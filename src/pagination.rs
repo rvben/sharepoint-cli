@@ -5,15 +5,21 @@ use crate::error::{CliError, Result};
 /// A repeated URL cannot advance a collection. Ignore fragments, which are
 /// never sent to the server, when detecting continuation cycles.
 pub(crate) fn record_page(seen: &mut HashSet<String>, url: &str) -> Result<()> {
-    let mut page =
-        url::Url::parse(url).map_err(|_| CliError::Protocol("invalid pagination URL".into()))?;
-    page.set_fragment(None);
-    if !seen.insert(page.to_string()) {
+    let page = page_key(url).ok_or_else(|| CliError::Protocol("invalid pagination URL".into()))?;
+    if !seen.insert(page) {
         return Err(CliError::Protocol(
             "pagination repeated a continuation URL".into(),
         ));
     }
     Ok(())
+}
+
+/// What identifies a fetched page: its URL without the fragment, which is
+/// never sent to the server. `None` for a string that is not a URL.
+pub(crate) fn page_key(url: &str) -> Option<String> {
+    let mut page = url::Url::parse(url).ok()?;
+    page.set_fragment(None);
+    Some(page.into())
 }
 
 /// Size of the complete result set, when this response alone establishes it.

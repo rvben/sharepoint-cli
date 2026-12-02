@@ -1,19 +1,19 @@
 //! CLI entry point: clap derive structs and the `run` dispatcher.
 
-use std::io;
+use std::io::{self, IsTerminal};
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 
 use crate::config::{self, ConfigFile, ENV_CLIENT_ID, ENV_PROFILE, ENV_TENANT, ResolvedConfig};
-use crate::error::Result;
+use crate::error::{CliError, Result};
 use crate::output::{OutputConfig, OutputFormat};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "sharepoint",
     about = "Agent-friendly SharePoint Online CLI",
-    after_help = "Get started:\n  sharepoint init                     Configure and sign in\n  sharepoint doctor                   Check configuration and access\n  sharepoint sites list               Discover your sites\n  sharepoint schema --command 'files ls'\n                                      Inspect one command for automation",
+    after_help = "Get started:\n  sharepoint init                     Configure and sign in\n  sharepoint doctor                   Check configuration and access\n  sharepoint sites list               Discover your sites\n  sharepoint tui                      Browse and download interactively\n  sharepoint schema --command 'files ls'\n                                      Inspect one command for automation",
     version,
     propagate_version = true,
     disable_help_subcommand = true
@@ -93,6 +93,16 @@ pub enum Command {
     /// Sub-commands: ls, stat, download, find.
     #[command(subcommand)]
     Files(FilesCmd),
+    /// Browse sites, libraries and files interactively, and download files.
+    ///
+    /// REF opens the browser at a site, library, folder or file; without it
+    /// the browser starts at the default site, or at the site list when none
+    /// is set. Needs an interactive terminal.
+    Tui {
+        /// Where to start: a site, library, folder or file, in any form `files` accepts.
+        #[arg(value_name = "REF")]
+        reference: Option<String>,
+    },
     /// Check configuration, credentials, and Microsoft Graph or SharePoint REST access.
     Doctor {
         /// Skip the network connectivity check.
@@ -310,6 +320,24 @@ pub async fn run(cli: Cli) -> Result<()> {
         clap_complete::generate(*shell, &mut Cli::command(), "sharepoint", &mut io::stdout());
         return Ok(());
     }
+    if matches!(cli.command, Command::Tui { .. }) {
+        // Refused before config and auth load, which a script calling the
+        // browser has no use for.
+        if cli.output_format() == OutputFormat::Json {
+            return Err(CliError::Input(
+                "`sharepoint tui` is interactive and has no JSON output; \
+                 use `files ls`, `files find` or `files stat` for data"
+                    .into(),
+            ));
+        }
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return Err(CliError::Input(
+                "`sharepoint tui` needs an interactive terminal; \
+                 scripts should use the other commands"
+                    .into(),
+            ));
+        }
+    }
     let rt = Runtime::build(&cli)?;
     match cli.command {
         Command::Schema { .. } | Command::Completions { .. } => unreachable!(),
@@ -321,6 +349,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Drives(sub) => crate::commands::drives::run(&rt, sub).await,
         Command::Files(sub) => crate::commands::files::run(&rt, sub).await,
         Command::Doctor { offline } => crate::commands::doctor::run(&rt, offline).await,
+        Command::Tui { reference } => crate::tui::run(&rt, reference.as_deref()).await,
     }
 }
 

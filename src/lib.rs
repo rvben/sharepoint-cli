@@ -20,4 +20,5 @@ pub mod output;
 pub(crate) mod pagination;
 pub(crate) mod reference;
 pub mod rest;
+pub(crate) mod tui;
 pub(crate) mod util;

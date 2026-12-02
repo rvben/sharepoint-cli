@@ -1,7 +1,12 @@
 //! `sharepoint files ls | stat | download | find`
 
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
+
 use tokio::fs::File;
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 
 use crate::backend::Backend;
 use crate::cli::{FilesCmd, Runtime};
@@ -312,6 +317,44 @@ async fn download(
     }
 
     let path = std::path::Path::new(target);
+    let n = save_download(
+        &backend,
+        &r.site,
+        &r.drive,
+        &r.parsed.path,
+        path,
+        overwrite,
+        None,
+    )
+    .await?;
+    rt.out
+        .print_message(&format!("Downloaded {n} byte(s) to {}", path.display()));
+    if rt.out.json {
+        rt.out.print_json(&serde_json::json!({
+            "path": path.display().to_string(),
+            "bytes": n,
+        }));
+    }
+    Ok(())
+}
+
+/// Download `item_path` from `drive` into the local file `path`.
+///
+/// The transfer is staged in a temporary file beside the destination and
+/// committed only once complete, so a failed or cancelled transfer leaves no
+/// partial file. Without `overwrite`, an existing destination (including one
+/// created while the transfer ran) is never replaced. `progress`, when given,
+/// counts the bytes written so far.
+pub(crate) async fn save_download(
+    backend: &Backend,
+    site: &Site,
+    drive: &Drive,
+    item_path: &str,
+    path: &std::path::Path,
+    overwrite: bool,
+    progress: Option<Arc<AtomicU64>>,
+) -> Result<u64> {
+    let target = path.display();
     if path.exists() && !overwrite {
         return Err(CliError::Input(format!(
             "'{target}' already exists; use --overwrite to replace it"
@@ -336,18 +379,24 @@ async fn download(
         .prefix(".sharepoint-download-")
         .tempfile_in(parent)
         .map_err(|e| CliError::Other(format!("stage download for '{target}': {e}")))?;
-    let mut file = File::from_std(
+    let file = File::from_std(
         staged
             .reopen()
             .map_err(|e| CliError::Other(format!("open staged download: {e}")))?,
     );
+    let mut writer = CountingWriter {
+        inner: file,
+        count: progress,
+    };
     let n = backend
-        .download_to_writer(&r.site, &r.drive, &r.parsed.path, &mut file)
+        .download_to_writer(site, drive, item_path, &mut writer)
         .await?;
-    file.sync_all()
+    writer
+        .inner
+        .sync_all()
         .await
         .map_err(|e| CliError::Other(format!("sync download: {e}")))?;
-    drop(file);
+    drop(writer);
     // persist_noclobber also protects files created while the transfer ran;
     // an existence check alone would allow a race to overwrite user data.
     let committed = if overwrite {
@@ -364,15 +413,35 @@ async fn download(
             CliError::Other(format!("save download to '{target}': {}", e.error))
         }
     })?;
-    rt.out
-        .print_message(&format!("Downloaded {n} byte(s) to {}", path.display()));
-    if rt.out.json {
-        rt.out.print_json(&serde_json::json!({
-            "path": path.display().to_string(),
-            "bytes": n,
-        }));
+    Ok(n)
+}
+
+/// Forwards writes to `inner` and adds each accepted byte count to `count`.
+struct CountingWriter<W> {
+    inner: W,
+    count: Option<Arc<AtomicU64>>,
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for CountingWriter<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let polled = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let (Poll::Ready(Ok(n)), Some(count)) = (&polled, &self.count) {
+            count.fetch_add(*n as u64, Ordering::Relaxed);
+        }
+        polled
     }
-    Ok(())
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 async fn find(
@@ -473,4 +542,33 @@ fn filter_fields(mut value: serde_json::Value, fields: &[String]) -> serde_json:
         map.retain(|k, _| fields.iter().any(|f| f == k));
     }
     value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn counting_writer_forwards_bytes_and_counts_them() {
+        let count = Arc::new(AtomicU64::new(0));
+        let mut writer = CountingWriter {
+            inner: Vec::new(),
+            count: Some(count.clone()),
+        };
+        writer.write_all(b"hello ").await.unwrap();
+        writer.write_all(b"world").await.unwrap();
+        writer.flush().await.unwrap();
+        assert_eq!(writer.inner, b"hello world");
+        assert_eq!(count.load(Ordering::Relaxed), 11);
+    }
+
+    #[tokio::test]
+    async fn counting_writer_without_a_counter_still_writes() {
+        let mut writer = CountingWriter {
+            inner: Vec::new(),
+            count: None,
+        };
+        writer.write_all(b"abc").await.unwrap();
+        assert_eq!(writer.inner, b"abc");
+    }
 }

@@ -483,6 +483,14 @@ fn enrich_v0_3(schema: &mut Value) {
         "output_fields":[{"name":"checks","type":"array","items":{"type":"object"}},{"name":"healthy","type":"boolean"}]
     }));
     commands.push(json!({
+        "name":"tui",
+        "description":"Browse sites, libraries and files interactively, and download files. Needs an interactive terminal; agents and scripts should use the other commands.",
+        "mutating":true,
+        "output_kind":"opaque",
+        "media_type":"text/x-terminal",
+        "args":[{"name":"REF","type":"string","description":"Where to start: a site, library, folder or file, in any form files accepts"}]
+    }));
+    commands.push(json!({
         "name":"completions",
         "description":"Generate a shell completion script.",
         "mutating":false,
@@ -507,7 +515,12 @@ fn enrich_v0_3(schema: &mut Value) {
                 "read_only"
             } else if matches!(
                 name.as_str(),
-                "auth logout" | "profile use" | "profile remove" | "sites use" | "files download"
+                "auth logout"
+                    | "profile use"
+                    | "profile remove"
+                    | "sites use"
+                    | "files download"
+                    | "tui"
             ) {
                 "idempotent"
             } else {

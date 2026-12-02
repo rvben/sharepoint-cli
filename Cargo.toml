@@ -31,6 +31,9 @@ chrono = { version = "0.4", default-features = false, features = ["serde", "cloc
 httpdate = "1"
 tempfile = "3"
 tracing = "0.1"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
+open = "5.3"
+unicode-width = "0.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
