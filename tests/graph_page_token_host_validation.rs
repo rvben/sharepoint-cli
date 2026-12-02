@@ -1,11 +1,12 @@
 mod support;
 
 use predicates::str::contains;
-use sharepoint_cli::graph::{Cursor, encode_cursor};
+use sharepoint_cli::graph::{Cursor, encode_cursor, sites_scope};
 
 #[test]
 fn page_token_pointing_at_attacker_host_is_rejected() {
     let cursor = Cursor {
+        scope: sites_scope(None),
         next: Some("https://attacker.example/v1.0/sites?$skiptoken=evil".to_string()),
         skip: 0,
     };

@@ -13,7 +13,7 @@ use crate::cli::{FilesCmd, Runtime};
 use crate::error::{CliError, Result};
 use crate::graph::drives::{Drive, canonical_json};
 use crate::graph::sites::Site;
-use crate::graph::{decode_cursor, encode_cursor, page_cursor};
+use crate::graph::{children_scope, decode_cursor, encode_cursor, page_cursor, search_scope};
 use crate::output::terminal_width;
 use crate::reference::{ParsedRef, parse};
 
@@ -190,9 +190,10 @@ async fn ls(
 
     // Paginated single-level listing.
     let effective_limit = limit.unwrap_or(DEFAULT_LIMIT);
+    let scope = children_scope(&r.drive.id, &r.parsed.path);
     let (mut current_url, mut skip) = if let Some(token) = page {
         let endpoint = backend.cursor_endpoint().await;
-        let cursor = decode_cursor(&endpoint, token)?;
+        let cursor = decode_cursor(&endpoint, token, &scope)?;
         (cursor.next, cursor.skip)
     } else {
         (None, 0)
@@ -216,6 +217,7 @@ async fn ls(
             items.push(it.clone());
             if !all && items.len() >= effective_limit {
                 break 'outer page_cursor(
+                    &scope,
                     &pageres.fetched_url,
                     pageres.next_url,
                     idx + 1,
@@ -547,11 +549,12 @@ async fn find(
     let (backend, r) = resolve(rt, reference).await?;
     // Permissive default query when only --name is given (Graph requires a query).
     let q = query.unwrap_or("*");
+    let scope = search_scope(&r.drive.id, &r.parsed.path, q, name_glob);
 
     // Decode the incoming page token to a (url, skip) cursor.
     let (mut current_url, mut skip) = if let Some(token) = page {
         let endpoint = backend.cursor_endpoint().await;
-        let cursor = decode_cursor(&endpoint, token)?;
+        let cursor = decode_cursor(&endpoint, token, &scope)?;
         (cursor.next, cursor.skip)
     } else {
         (None, 0)
@@ -583,7 +586,13 @@ async fn find(
                 // relies on the glob filter being stateless: re-applying it to the same
                 // items on the resumed page yields identical filter decisions, so no item
                 // is double-emitted or skipped.
-                break 'outer page_cursor(&res.fetched_url, res.next_url, idx + 1, res.items.len());
+                break 'outer page_cursor(
+                    &scope,
+                    &res.fetched_url,
+                    res.next_url,
+                    idx + 1,
+                    res.items.len(),
+                );
             }
         }
         skip = 0;

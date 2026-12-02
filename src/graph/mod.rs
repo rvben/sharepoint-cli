@@ -169,6 +169,11 @@ fn map_status(status: StatusCode, body: &str, detail: &str) -> CliError {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cursor {
+    /// The listing the token continues, as `sites_scope`, `children_scope`
+    /// or `search_scope` name it. A continuation URL cannot be checked
+    /// against the command it is resumed with: resumed with another folder or
+    /// query, it would list what it names under the wrong heading.
+    pub scope: String,
     /// The Graph URL to fetch next. `None` means the collection is exhausted.
     pub next: Option<String>,
     /// Number of items to skip at the beginning of the page returned by `next`.
@@ -177,8 +182,40 @@ pub struct Cursor {
     pub skip: usize,
 }
 
+/// The scope of a `sites list` token.
+pub fn sites_scope(query: Option<&str>) -> String {
+    scope(&[Some("sites"), query])
+}
+
+/// The scope of a `files ls` token: the folder `folder` of drive `drive_id`.
+pub(crate) fn children_scope(drive_id: &str, folder: &str) -> String {
+    scope(&[Some("ls"), Some(drive_id), Some(folder.trim_matches('/'))])
+}
+
+/// The scope of a `files find` token.
+pub(crate) fn search_scope(
+    drive_id: &str,
+    folder: &str,
+    query: &str,
+    name: Option<&str>,
+) -> String {
+    scope(&[
+        Some("find"),
+        Some(drive_id),
+        Some(folder.trim_matches('/')),
+        Some(query),
+        name,
+    ])
+}
+
+/// The parts as a JSON array, which keeps them apart whatever they contain.
+fn scope(parts: &[Option<&str>]) -> String {
+    serde_json::to_string(parts).expect("a list of strings serializes")
+}
+
 /// Resume inside the fetched page only when it still has unconsumed items.
 pub(crate) fn page_cursor(
+    scope: &str,
     fetched: &str,
     next: Option<String>,
     consumed: usize,
@@ -186,11 +223,13 @@ pub(crate) fn page_cursor(
 ) -> Option<Cursor> {
     if consumed < page_len {
         Some(Cursor {
+            scope: scope.to_owned(),
             next: Some(fetched.to_owned()),
             skip: consumed,
         })
     } else {
         next.map(|url| Cursor {
+            scope: scope.to_owned(),
             next: Some(url),
             skip: 0,
         })
@@ -205,10 +244,11 @@ pub fn encode_cursor(cursor: &Cursor) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json.as_bytes())
 }
 
-/// Decode a `--page` token back to a `Cursor`, validating that any URL in
-/// `cursor.next` has the same origin (scheme, host, and port) as the API endpoint.
+/// Decode a `--page` token back to a `Cursor`, validating that it continues
+/// the listing `scope` names and that any URL in `cursor.next` has the same
+/// origin (scheme, host, and port) as the API endpoint.
 /// Reject credentials in URLs and foreign origins before attaching credentials.
-pub(crate) fn decode_cursor(graph_endpoint: &str, token: &str) -> Result<Cursor> {
+pub(crate) fn decode_cursor(graph_endpoint: &str, token: &str, scope: &str) -> Result<Cursor> {
     use base64::Engine as _;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(token.as_bytes())
@@ -217,6 +257,11 @@ pub(crate) fn decode_cursor(graph_endpoint: &str, token: &str) -> Result<Cursor>
         .map_err(|_| CliError::Input("invalid page token (not utf-8)".into()))?;
     let cursor: Cursor =
         serde_json::from_str(&s).map_err(|_| CliError::Input("invalid page token".into()))?;
+    if cursor.scope != scope {
+        return Err(CliError::Input(
+            "invalid page token for this collection".into(),
+        ));
+    }
     if let Some(ref url) = cursor.next {
         validate_token_host(graph_endpoint, url)?;
     }
@@ -304,11 +349,17 @@ mod tests {
     fn cursor_round_trips_with_skip() {
         let url = "https://graph.microsoft.com/v1.0/sites?$skiptoken=ABC";
         let cursor = Cursor {
+            scope: sites_scope(None),
             next: Some(url.to_string()),
             skip: 42,
         };
         let encoded = encode_cursor(&cursor);
-        let decoded = decode_cursor("https://graph.microsoft.com/v1.0", &encoded).unwrap();
+        let decoded = decode_cursor(
+            "https://graph.microsoft.com/v1.0",
+            &encoded,
+            &sites_scope(None),
+        )
+        .unwrap();
         assert_eq!(decoded.next.as_deref(), Some(url));
         assert_eq!(decoded.skip, 42);
     }
@@ -316,11 +367,17 @@ mod tests {
     #[test]
     fn cursor_round_trips_exhausted() {
         let cursor = Cursor {
+            scope: sites_scope(None),
             next: None,
             skip: 0,
         };
         let encoded = encode_cursor(&cursor);
-        let decoded = decode_cursor("https://graph.microsoft.com/v1.0", &encoded).unwrap();
+        let decoded = decode_cursor(
+            "https://graph.microsoft.com/v1.0",
+            &encoded,
+            &sites_scope(None),
+        )
+        .unwrap();
         assert!(decoded.next.is_none());
         assert_eq!(decoded.skip, 0);
     }
@@ -328,18 +385,29 @@ mod tests {
     #[test]
     fn decode_cursor_rejects_token_pointing_at_wrong_host() {
         let cursor = Cursor {
+            scope: sites_scope(None),
             next: Some("https://attacker.example/v1.0/sites?$skiptoken=evil".to_string()),
             skip: 0,
         };
         let token = encode_cursor(&cursor);
-        let err = decode_cursor("https://graph.microsoft.com/v1.0", &token).unwrap_err();
+        let err = decode_cursor(
+            "https://graph.microsoft.com/v1.0",
+            &token,
+            &sites_scope(None),
+        )
+        .unwrap_err();
         assert!(matches!(err, CliError::Input(_)));
         assert!(err.to_string().contains("host"));
     }
 
     #[test]
     fn decode_cursor_rejects_invalid_base64() {
-        let err = decode_cursor("https://graph.microsoft.com/v1.0", "!!!").unwrap_err();
+        let err = decode_cursor(
+            "https://graph.microsoft.com/v1.0",
+            "!!!",
+            &sites_scope(None),
+        )
+        .unwrap_err();
         assert!(matches!(err, CliError::Input(_)));
     }
 
@@ -349,7 +417,12 @@ mod tests {
         // Simulate an old-format token: base64-encoded plain URL (not JSON).
         let old_token = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(b"https://graph.microsoft.com/v1.0/sites?$skiptoken=old");
-        let err = decode_cursor("https://graph.microsoft.com/v1.0", &old_token).unwrap_err();
+        let err = decode_cursor(
+            "https://graph.microsoft.com/v1.0",
+            &old_token,
+            &sites_scope(None),
+        )
+        .unwrap_err();
         assert!(matches!(err, CliError::Input(_)));
     }
 }

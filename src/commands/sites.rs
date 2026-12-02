@@ -4,7 +4,7 @@ use crate::backend::Backend;
 use crate::cli::{Runtime, SitesCmd};
 use crate::config;
 use crate::error::{CliError, Result};
-use crate::graph::{decode_cursor, encode_cursor, page_cursor, sites};
+use crate::graph::{decode_cursor, encode_cursor, page_cursor, sites, sites_scope};
 
 pub async fn run(rt: &Runtime, cmd: SitesCmd) -> Result<()> {
     match cmd {
@@ -30,9 +30,10 @@ async fn list(
     let backend = Backend::from_runtime(rt)?;
 
     // Decode the incoming page token to a (url, skip) cursor.
+    let scope = sites_scope(query);
     let (mut current_url, mut skip) = if let Some(token) = page {
         let endpoint = backend.cursor_endpoint().await;
-        let cursor = decode_cursor(&endpoint, token)?;
+        let cursor = decode_cursor(&endpoint, token, &scope)?;
         (cursor.next, cursor.skip)
     } else {
         (None, 0)
@@ -56,7 +57,13 @@ async fn list(
             }
             items.push(s.clone());
             if !all && items.len() >= limit {
-                break 'outer page_cursor(&res.fetched_url, res.next_url, idx + 1, res.items.len());
+                break 'outer page_cursor(
+                    &scope,
+                    &res.fetched_url,
+                    res.next_url,
+                    idx + 1,
+                    res.items.len(),
+                );
             }
         }
         skip = 0;
@@ -68,6 +75,7 @@ async fn list(
             }
         } else {
             break res.next_url.map(|url| crate::graph::Cursor {
+                scope: scope.clone(),
                 next: Some(url),
                 skip: 0,
             });

@@ -179,7 +179,9 @@ should use the regular commands.
   4 (not found), 5 (API failure), 6 (rate limit), and 7 (conflict).
 
 List responses contain `items`, `total`, and an opaque `next` cursor. Pass a
-non-null cursor back with `--page`; stop when `next` is null. `--limit` must be
+non-null cursor back with `--page` to the command, reference, query and name
+filter that returned it: a cursor resumes only that listing, and any other
+refuses it as invalid input. Stop when `next` is null. `--limit` must be
 positive and sets an upper bound; `sites list` can return fewer items when a
 server page ends first. Use `--all` for sites, drives, file listings,
 and search to fetch all remaining pages. `files ls --recursive` returns the
