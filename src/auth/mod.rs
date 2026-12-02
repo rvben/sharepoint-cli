@@ -15,9 +15,11 @@
 //!
 //! When the cached token is stale, exactly one caller becomes the designated
 //! refresher (`refreshing = true`). All other concurrent callers detect the
-//! flag, release the lock, and wait on the shared `Notify`. When the refresh
-//! completes (success or failure) the refresher wakes all waiters, which then
-//! re-enter the loop and read the now-updated cache from disk.
+//! flag, release the lock, and wait on the shared `Notify`. The refresh runs
+//! as its own task, so it finishes even when the caller that started it is
+//! cancelled. When it completes (success or failure) it persists the result,
+//! then wakes all waiters, which re-enter the loop and read the now-updated
+//! cache from disk.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -187,68 +189,44 @@ impl AuthContext {
 
             // --- Phase 3: claim the refresh slot or wait for another caller ---
             {
-                let mut guard = mutex.lock().await;
+                let guard = mutex.lock().await;
                 if guard.refreshing {
-                    // Another caller is already refreshing. Release lock and wait.
+                    // Another caller is already refreshing. Register for the
+                    // wake-up before releasing the lock so it cannot be missed.
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
                     drop(guard);
-                    notify.notified().await;
+                    notified.await;
                     // Re-enter the outer loop to re-read the (now-updated) cache.
                     continue;
                 }
+                let mut guard = guard;
                 // We are the designated refresher.
                 guard.refreshing = true;
                 // lock released here
             }
 
-            // --- Phase 4: refresh network call (no lock held) ---
-            let rt_owned = match entry.refresh_token.clone() {
-                Some(rt) => rt,
-                None => {
-                    // Release the single-flight guard before returning.
-                    let mut guard = mutex.lock().await;
-                    guard.refreshing = false;
-                    notify.notify_waiters();
-                    drop(guard);
-                    return Err(CliError::Auth(
-                        "cached entry has no refresh_token; run `sharepoint auth login`".into(),
-                    ));
-                }
-            };
-            let scope = device_code::default_scope(read_only);
-            let refresh_result = device_code::refresh(
-                &http,
-                &login_endpoint,
-                &tenant,
-                &client_id,
-                &rt_owned,
-                scope,
-            )
-            .await;
-
-            // --- Phase 5: commit result (lock held briefly) ---
-            {
-                let mut guard = mutex.lock().await;
-                guard.refreshing = false;
-                notify.notify_waiters();
-                // lock released here
-            }
-
-            let resp = refresh_result?;
-            let access_token = resp.access_token.clone();
-
-            // --- Phase 6: persist rotated token to disk (no lock held) ---
-            let new_entry = token_cache::CacheEntry {
-                account: entry.account.clone(),
-                access_token: resp.access_token,
-                access_token_expires_at: Utc::now() + Duration::seconds(resp.expires_in as i64),
-                refresh_token: Some(resp.refresh_token),
-                scopes: resp.scope.split(' ').map(String::from).collect(),
-            };
-            // Best-effort: if the write fails, callers still get the fresh token
-            // this time; the next call will attempt a disk refresh again.
-            let _ = token_cache::upsert(&cache_path, &key, new_entry);
-
-            return Ok(access_token);
+            // --- Phases 4-6: refresh, persist, release the slot ---
+            // The refresh runs as its own task, so a caller that is cancelled
+            // mid-refresh (a TUI abandoning a listing) cannot leave the slot
+            // claimed and every later caller waiting.
+            let refresh = tokio::spawn(refresh_and_release(
+                self.inner.clone(),
+                Refresh {
+                    http,
+                    login_endpoint,
+                    tenant,
+                    client_id,
+                    scope: device_code::default_scope(read_only),
+                    cache_path,
+                    key,
+                    entry,
+                },
+            ));
+            return refresh
+                .await
+                .map_err(|e| CliError::Auth(format!("token refresh stopped: {e}")))?;
         }
     }
 
@@ -259,6 +237,64 @@ impl AuthContext {
     pub(crate) async fn config(&self) -> ResolvedConfig {
         self.inner.0.lock().await.cfg.clone()
     }
+}
+
+/// Everything one refresh needs, owned so it can run as its own task.
+struct Refresh {
+    http: reqwest::Client,
+    login_endpoint: String,
+    tenant: String,
+    client_id: String,
+    scope: &'static str,
+    cache_path: PathBuf,
+    key: String,
+    entry: token_cache::CacheEntry,
+}
+
+/// Exchange the cached refresh token, persist the result, then release the
+/// single-flight slot and wake the waiters. Persisting first means a woken
+/// waiter reads the new token instead of refreshing again with the rotated
+/// (already used) refresh token. The exchange runs as a task of its own so
+/// that even a panic in it ends here, and the slot is still released.
+async fn refresh_and_release(inner: Arc<(Mutex<State>, Notify)>, job: Refresh) -> Result<String> {
+    let result = tokio::spawn(refresh_and_persist(job))
+        .await
+        .unwrap_or_else(|e| Err(CliError::Auth(format!("token refresh stopped: {e}"))));
+    let (mutex, notify) = &*inner;
+    let mut guard = mutex.lock().await;
+    guard.refreshing = false;
+    notify.notify_waiters();
+    drop(guard);
+    result
+}
+
+async fn refresh_and_persist(job: Refresh) -> Result<String> {
+    let Some(refresh_token) = job.entry.refresh_token.clone() else {
+        return Err(CliError::Auth(
+            "cached entry has no refresh_token; run `sharepoint auth login`".into(),
+        ));
+    };
+    let resp = device_code::refresh(
+        &job.http,
+        &job.login_endpoint,
+        &job.tenant,
+        &job.client_id,
+        &refresh_token,
+        job.scope,
+    )
+    .await?;
+    let access_token = resp.access_token.clone();
+    let new_entry = token_cache::CacheEntry {
+        account: job.entry.account.clone(),
+        access_token: resp.access_token,
+        access_token_expires_at: Utc::now() + Duration::seconds(resp.expires_in as i64),
+        refresh_token: Some(resp.refresh_token),
+        scopes: resp.scope.split(' ').map(String::from).collect(),
+    };
+    // Best-effort: if the write fails, callers still get the fresh token
+    // this time; the next call will attempt a disk refresh again.
+    let _ = token_cache::upsert(&job.cache_path, &job.key, new_entry);
+    Ok(access_token)
 }
 
 #[cfg(test)]
