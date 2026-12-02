@@ -200,6 +200,19 @@ fn fake_browser(dir: &std::path::Path, script: &str) -> std::path::PathBuf {
     browser
 }
 
+/// The bash on `PATH`, for scripts that need it: a Nix build sandbox has only
+/// `/bin/sh`.
+#[cfg(unix)]
+fn bash() -> String {
+    let path = std::env::var("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("bash"))
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| "/bin/bash".into())
+        .display()
+        .to_string()
+}
+
 /// A stand-in browser that exits at once without opening DevTools, as a
 /// Chromium does when another instance already holds its profile.
 #[cfg(unix)]
@@ -214,10 +227,11 @@ fn exiting_browser(dir: &std::path::Path) -> std::path::PathBuf {
 /// answered; `$d` is the profile directory.
 #[cfg(unix)]
 fn pipe_browser(dir: &std::path::Path, cookies: &str, on_close: &str) -> std::path::PathBuf {
+    let bash = bash();
     fake_browser(
         dir,
         &format!(
-            r#"#!/bin/bash
+            r#"#!{bash}
 for a; do case $a in --user-data-dir=*) d=${{a#--user-data-dir=}};; --remote-debugging-pipe) pipe=1;; esac; done
 [ "$pipe" = 1 ] || exit 9
 re='"id":([0-9]+)'
@@ -279,13 +293,14 @@ async fn login_signs_in_over_devtools_pipe() {
 #[cfg(unix)]
 #[tokio::test]
 async fn login_reports_browser_closed_during_sign_in_as_cancelled() {
+    let bash = bash();
     for before_exit in ["", "sleep 30 &"] {
         let server = MockServer::start().await;
         let dir = tempfile::tempdir().unwrap();
         let browser = fake_browser(
             dir.path(),
             &format!(
-                r#"#!/bin/bash
+                r#"#!{bash}
 re='"id":([0-9]+)'
 IFS= read -r -d '' msg <&3
 [[ $msg =~ $re ]] || exit 8
