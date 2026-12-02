@@ -287,7 +287,7 @@ async fn refresh_and_persist(job: Refresh) -> Result<String> {
     let new_entry = token_cache::CacheEntry {
         account: job.entry.account.clone(),
         access_token: resp.access_token,
-        access_token_expires_at: Utc::now() + Duration::seconds(resp.expires_in as i64),
+        access_token_expires_at: resp.expires_at,
         refresh_token: Some(resp.refresh_token),
         scopes: resp.scope.split(' ').map(String::from).collect(),
     };

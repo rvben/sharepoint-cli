@@ -1,6 +1,6 @@
 //! `sharepoint auth login | logout | status`
 
-use chrono::{Duration, Utc};
+use chrono::Utc;
 
 use crate::auth::{
     AuthContext, browser, device_code, require_client_id, session_store, token_cache,
@@ -99,7 +99,7 @@ async fn login(rt: &Runtime) -> Result<()> {
             oid: claims.oid.clone(),
         },
         access_token: resp.access_token,
-        access_token_expires_at: Utc::now() + Duration::seconds(resp.expires_in as i64),
+        access_token_expires_at: resp.expires_at,
         refresh_token: Some(resp.refresh_token),
         scopes: resp.scope.split(' ').map(String::from).collect(),
     };

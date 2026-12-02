@@ -213,4 +213,44 @@ async fn refresh_retries_on_single_503_then_succeeds() {
     .expect("should succeed after retry");
 
     assert_eq!(tok.access_token, "AT-NEW");
+    // The lifetime as sent, and the instant it ends.
+    assert_eq!(tok.expires_in, 3600);
+    let left = (tok.expires_at - chrono::Utc::now()).num_seconds();
+    assert!((3500..=3600).contains(&left), "{left} seconds left");
+}
+
+/// A token lifetime no clock can represent is a malformed response: refresh
+/// reports it as an auth error instead of panicking.
+#[tokio::test]
+async fn refresh_rejects_an_unrepresentable_token_lifetime() {
+    // Too large for a signed count of seconds, and representable as seconds
+    // but past the last instant a timestamp can hold.
+    for expires_in in [u64::MAX, 9_000_000_000_000] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/tenant/oauth2/v2.0/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "AT-NEW",
+                "refresh_token": "RT-NEW",
+                "expires_in": expires_in,
+                "scope": "User.Read"
+            })))
+            .mount(&server)
+            .await;
+        let client = reqwest::Client::new();
+        let err = refresh(
+            &client,
+            &server.uri(),
+            "tenant",
+            "cid",
+            "RT-OLD",
+            "User.Read",
+        )
+        .await
+        .expect_err("an unrepresentable lifetime is an error");
+        assert!(
+            matches!(err, sharepoint_cli::error::CliError::Auth(ref m) if m.contains("expires_in")),
+            "expires_in {expires_in}: {err:?}"
+        );
+    }
 }

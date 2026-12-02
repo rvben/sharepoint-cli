@@ -15,6 +15,7 @@
 use std::time::Duration;
 
 use base64::Engine;
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use tokio::time::sleep;
 
@@ -102,8 +103,26 @@ pub struct TokenResponse {
     pub access_token: String,
     pub refresh_token: String,
     pub id_token: String,
+    /// The access token's lifetime in seconds, as the endpoint sent it.
     pub expires_in: u64,
+    /// When the access token stops being valid: `expires_in` counted from
+    /// when the response was read.
+    pub expires_at: DateTime<Utc>,
     pub scope: String,
+}
+
+/// The expiry instant for a token that lives `expires_in` seconds from now.
+/// A lifetime no clock can represent is a malformed response, not a panic.
+fn expiry_from(expires_in: u64) -> Result<DateTime<Utc>> {
+    i64::try_from(expires_in)
+        .ok()
+        .and_then(chrono::Duration::try_seconds)
+        .and_then(|lifetime| Utc::now().checked_add_signed(lifetime))
+        .ok_or_else(|| {
+            CliError::Auth(format!(
+                "token endpoint returned an unusable expires_in of {expires_in} seconds"
+            ))
+        })
 }
 
 /// Identity claims we extract from the id_token (`oid`, `tid`,
@@ -266,6 +285,7 @@ pub async fn poll_for_token(
                     CliError::Auth("no id_token returned (need 'openid' scope)".into())
                 })?,
                 expires_in: raw.expires_in,
+                expires_at: expiry_from(raw.expires_in)?,
                 scope: raw.scope.unwrap_or_default(),
             });
         }
@@ -356,6 +376,7 @@ pub async fn refresh(
                 .unwrap_or_else(|| refresh_token.to_string()),
             id_token: raw.id_token.unwrap_or_default(),
             expires_in: raw.expires_in,
+            expires_at: expiry_from(raw.expires_in)?,
             scope: raw.scope.unwrap_or_default(),
         });
     }
