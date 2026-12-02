@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.1.5](https://github.com/rvben/sharepoint-cli/compare/v0.1.4...v0.1.5) - 2026-12-02
+
+### Added
+
+- **auth**: sign in over a private DevTools pipe on Linux and macOS ([7c8b9b4](https://github.com/rvben/sharepoint-cli/commit/7c8b9b43823b73e2f54e62b120e3ac5cf2452520))
+
 ## [0.1.4](https://github.com/rvben/sharepoint-cli/compare/v0.1.3...v0.1.4) - 2026-12-02
 
 ### Fixed
