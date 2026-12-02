@@ -94,8 +94,10 @@ impl OutputConfig {
     /// Machine-readable mode writes a one-line JSON envelope to stderr; text
     /// mode writes one human-readable error. Stdout remains data-only.
     ///
-    /// Returns the exit code the caller should use.
+    /// Returns the exit code the caller should use. An error that cannot be
+    /// written (stderr closed, its terminal gone) still yields that code.
     pub fn render_error(&self, err: &CliError) -> i32 {
+        use std::io::Write as _;
         let exit = exit_code_for(err);
         let kind = kind_for(err);
         let envelope = json!({
@@ -105,14 +107,16 @@ impl OutputConfig {
                 "exit_code": exit,
             }
         });
-        if self.json {
-            eprintln!(
+        let mut stderr = std::io::stderr().lock();
+        let _ = if self.json {
+            writeln!(
+                stderr,
                 "{}",
                 serde_json::to_string(&envelope).expect("serialize error envelope")
-            );
+            )
         } else {
-            eprintln!("error: {err}");
-        }
+            writeln!(stderr, "error: {err}")
+        };
         exit
     }
 }

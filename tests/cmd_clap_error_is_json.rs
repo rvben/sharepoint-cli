@@ -72,3 +72,22 @@ fn unexpected_argument_error_omits_tips_and_usage() {
     let message = v["error"]["message"].as_str().unwrap();
     assert_eq!(message, "unexpected argument '--bogus' found");
 }
+
+/// An error that cannot be written still ends with its own exit code, not a
+/// panic: stderr here is a pipe nobody reads any more.
+#[test]
+fn unwritable_stderr_keeps_the_error_exit_code() {
+    for format in ["json", "text"] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let status = std::process::Command::new(assert_cmd::cargo::cargo_bin("sharepoint"))
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .args(["--output", format, "--bogus-flag"])
+            .stdout(std::process::Stdio::null())
+            .stderr(writer)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(2), "{format}");
+    }
+}
