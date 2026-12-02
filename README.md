@@ -105,6 +105,10 @@ sharepoint doctor
 sharepoint tui
 ```
 
+A `<library>` is its title, as `drives list` shows it, or the name in its URL:
+the `Documents` library usually lives at `Shared Documents`, so a link copied
+from the browser works too.
+
 For a headless or staged setup, provide the tenant and public-client application
 ID explicitly and defer sign-in:
 

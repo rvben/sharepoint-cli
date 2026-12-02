@@ -123,6 +123,7 @@ mod tests {
             name: "Documents".into(),
             drive_type: "documentLibrary".into(),
             root_folder: Some("/sites/M/Shared Documents".into()),
+            web_url: None,
         };
         let u = build_url(&c, &d, "", "budget").unwrap();
         assert!(

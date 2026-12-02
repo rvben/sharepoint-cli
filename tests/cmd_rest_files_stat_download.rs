@@ -71,6 +71,40 @@ async fn stat_returns_canonical_file() {
     assert!(v.get("download_url").is_none());
 }
 
+/// A browser URL names the library by its URL segment (`Shared Documents`),
+/// not by its title (`Documents`); both reach the same library, so a web URL
+/// the tool prints can be passed back to it.
+#[tokio::test]
+async fn a_browser_url_finds_the_library_by_its_url_name() {
+    let server = MockServer::start().await;
+    mount_web(&server).await;
+    mount_lists(&server).await;
+    Mock::given(method("GET"))
+        .and(path(FILE_API))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "UniqueId": "I9", "Name": "q1.txt",
+            "ServerRelativeUrl": "/sites/Marketing/Shared Documents/Plans/q1.txt", "Length": "11"
+        })))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let stat = |reference: &str| -> serde_json::Value {
+        let out = sharepoint(&server, dir.path())
+            .args(["--output", "json", "files", "stat", reference])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&out).unwrap()
+    };
+    let v = stat("https://contoso.sharepoint.com/sites/Marketing/Shared%20Documents/Plans/q1.txt");
+    assert_eq!(v["id"], "I9", "{v}");
+    assert_eq!(v["path"], "/Plans/q1.txt", "{v}");
+    let again = stat(v["web_url"].as_str().unwrap());
+    assert_eq!(again["id"], "I9", "{again}");
+}
+
 #[tokio::test]
 async fn download_to_stdout_streams_value() {
     let server = MockServer::start().await;

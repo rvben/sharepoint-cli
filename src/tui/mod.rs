@@ -212,6 +212,8 @@ const RETRY: &str = "Request failed · r to retry";
 /// Why a search result without a known folder cannot be opened, downloaded
 /// or referenced.
 const UNPLACED: &str = "The service did not say which folder this result is in";
+const NO_LIBRARY_ADDRESS: &str =
+    "No CLI reference for this row: the service did not give the library's address";
 
 #[derive(Clone, Debug)]
 enum Row {
@@ -1030,8 +1032,15 @@ impl App {
                     Action::Copy(reference)
                 }
                 None => {
+                    let drive = match self.selected_row() {
+                        Some(Row::Library(drive)) => Some(drive),
+                        Some(Row::Item { .. }) => self.library().map(|(_, drive)| drive),
+                        _ => None,
+                    };
+                    let unaddressed = drive.is_some_and(|drive| drive.url_name().is_none());
                     self.notice = match self.selected_row() {
                         Some(Row::Item { path: None, .. }) => UNPLACED.into(),
+                        Some(_) if unaddressed => NO_LIBRARY_ADDRESS.into(),
                         Some(_) => {
                             "No CLI reference for this row: the root site has no site path".into()
                         }
@@ -1276,9 +1285,16 @@ impl Wanted {
 fn cli_reference(site: &Site, drive: Option<&Drive>, path: &str) -> Option<String> {
     let site_url = site.web_url.trim_end_matches('/');
     let mut reference = site_url.to_string();
-    if let Some(drive) = drive {
+    // The library goes in as its URL segment, which a URL reference matches
+    // first. Its title is no substitute: in a URL it can name the library
+    // whose URL segment it is.
+    let library = match drive {
+        Some(drive) => Some(drive.url_name()?),
+        None => None,
+    };
+    if let Some(library) = &library {
         reference.push('/');
-        reference.push_str(&encode_path_segments(&drive.name));
+        reference.push_str(&encode_path_segments(library));
         reference.push_str(&encode_path_segments(path));
     }
     // Only hand out a reference that parses back to this exact location.
@@ -1287,7 +1303,7 @@ fn cli_reference(site: &Site, drive: Option<&Drive>, path: &str) -> Option<Strin
     let site_key = |url: &str| percent_decode(url).to_lowercase();
     let same_site =
         matches!(&parsed.site, SiteRef::Url(url) if site_key(url) == site_key(site_url));
-    let same_library = parsed.library.as_deref() == drive.map(|d| d.name.as_str());
+    let same_library = parsed.library == library;
     (same_site && same_library && parsed.path == path).then_some(reference)
 }
 
@@ -1426,7 +1442,9 @@ async fn start_location(
     let Some(library) = parsed.library.as_deref() else {
         return Ok((Location::Libraries { site }, None, None));
     };
-    let drive = backend.find_drive(&site, library).await?;
+    let drive = backend
+        .find_drive(&site, library, parsed.library_in_url)
+        .await?;
     if parsed.path.is_empty() {
         return Ok((
             Location::Folder {

@@ -24,7 +24,8 @@ fn drive(id: &str, name: &str) -> Drive {
         id: id.into(),
         name: name.into(),
         drive_type: "documentLibrary".into(),
-        root_folder: None,
+        root_folder: Some(format!("/sites/Marketing/{name}")),
+        web_url: None,
     }
 }
 
@@ -1787,6 +1788,21 @@ fn references_parse_back_to_the_same_location() {
     );
 }
 
+/// A copied reference names the library by its URL segment where the
+/// service reports one, since a URL reference resolves that first.
+#[test]
+fn a_reference_uses_the_librarys_url_name() {
+    let site = marketing();
+    let docs = Drive {
+        root_folder: Some("/sites/Marketing/Shared Documents".into()),
+        ..drive("drive-d", "Documents")
+    };
+    assert_eq!(
+        cli_reference(&site, Some(&docs), "/a b.txt").as_deref(),
+        Some("https://contoso.sharepoint.com/sites/Marketing/Shared%20Documents/a%20b.txt")
+    );
+}
+
 /// SharePoint percent-encodes a site URL with non-ASCII characters, while a
 /// parsed reference carries the decoded path; both name the same site.
 #[test]
@@ -1809,6 +1825,45 @@ fn a_percent_encoded_site_url_has_a_reference() {
         cli_reference(&cafe, Some(&docs), "/menu.txt").as_deref(),
         Some("https://contoso.sharepoint.com/sites/Caf%C3%A9/Documents/menu.txt")
     );
+}
+
+/// Without the library's URL segment there is no safe reference: its title
+/// in a URL resolves first to a library whose URL segment it is, so `y`
+/// says why rather than copy a link to another library.
+#[test]
+fn a_library_without_an_address_has_no_reference() {
+    let reports = Drive {
+        root_folder: None,
+        web_url: None,
+        ..drive("drive-r", "Reports")
+    };
+    assert!(cli_reference(&marketing(), Some(&reports), "").is_none());
+    assert!(cli_reference(&marketing(), Some(&reports), "/a.txt").is_none());
+
+    let mut app = app_at(Location::Libraries { site: marketing() });
+    let first = app.first_request();
+    answer(
+        &mut app,
+        Action::Fetch(first),
+        vec![Row::Library(reports.clone())],
+    );
+    assert!(matches!(press(&mut app, KeyCode::Char('y')), Action::None));
+    assert_eq!(app.notice, NO_LIBRARY_ADDRESS);
+
+    let mut app = app_at(Location::Folder {
+        site: marketing(),
+        drive: reports,
+        path: String::new(),
+    });
+    let first = app.first_request();
+    answer(
+        &mut app,
+        Action::Fetch(first),
+        folder_rows("", &[("a", "a.txt", false)]),
+    );
+    assert!(app.reference().is_none());
+    assert!(matches!(press(&mut app, KeyCode::Char('y')), Action::None));
+    assert_eq!(app.notice, NO_LIBRARY_ADDRESS);
 }
 
 #[test]

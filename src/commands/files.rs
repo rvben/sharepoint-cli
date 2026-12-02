@@ -53,7 +53,9 @@ async fn resolve(rt: &Runtime, reference: &str) -> Result<(Backend, Resolved)> {
         ))
     })?;
 
-    let drive = backend.find_drive(&site, library).await?;
+    let drive = backend
+        .find_drive(&site, library, parsed.library_in_url)
+        .await?;
 
     Ok((
         backend,

@@ -70,10 +70,11 @@ impl Backend {
         }
     }
 
-    pub(crate) async fn find_drive(&self, site: &Site, name: &str) -> Result<Drive> {
+    /// `in_url`: the name is a URL segment, as `ParsedRef::library_in_url`.
+    pub(crate) async fn find_drive(&self, site: &Site, name: &str, in_url: bool) -> Result<Drive> {
         match self {
-            Backend::Graph(g) => graph::drives::find_drive_by_name(g, &site.id, name).await,
-            Backend::Rest(r) => rest::drives::find_drive_by_name(r, site, name).await,
+            Backend::Graph(g) => graph::drives::find_drive_by_name(g, &site.id, name, in_url).await,
+            Backend::Rest(r) => rest::drives::find_drive_by_name(r, site, name, in_url).await,
         }
     }
 

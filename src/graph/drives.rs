@@ -16,6 +16,59 @@ pub(crate) struct Drive {
     /// Server-relative URL of the library root (REST backend only; Graph leaves it `None`).
     #[serde(skip)]
     pub(crate) root_folder: Option<String>,
+    /// Browser URL of the library root, as Graph reports it.
+    #[serde(rename = "webUrl", default)]
+    pub(crate) web_url: Option<String>,
+}
+
+impl Drive {
+    /// The library's name as it appears in its URL, which can differ from
+    /// its display name: the `Documents` library usually lives at
+    /// `/sites/<site>/Shared Documents`.
+    pub(crate) fn url_name(&self) -> Option<String> {
+        let path = match (&self.root_folder, &self.web_url) {
+            (Some(root), _) => root.clone(),
+            (None, Some(url)) => {
+                let url = url.split(['?', '#']).next().unwrap_or_default();
+                crate::reference::percent_decode(url)
+            }
+            (None, None) => return None,
+        };
+        path.trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|segment| !segment.is_empty())
+            .map(str::to_string)
+    }
+}
+
+/// Picks the library a reference names, by title or by URL segment, so a
+/// link copied from the browser finds the library too. `in_url` says the name
+/// came from a URL path: the URL segment then wins over another library's
+/// title, and otherwise the title wins. Both comparisons ignore case.
+pub(crate) fn pick_drive(drives: &[Drive], name: &str, in_url: bool) -> Result<Drive> {
+    let lower = name.to_lowercase();
+    let by_title = || drives.iter().find(|d| d.name.to_lowercase() == lower);
+    let by_url = || {
+        drives
+            .iter()
+            .find(|d| d.url_name().is_some_and(|u| u.to_lowercase() == lower))
+    };
+    let found = if in_url {
+        by_url().or_else(by_title)
+    } else {
+        by_title().or_else(by_url)
+    };
+    found.cloned().ok_or_else(|| {
+        let available = drives
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        CliError::NotFound(format!(
+            "drive (library) '{name}' not found on this site. Available: {available}"
+        ))
+    })
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -103,23 +156,9 @@ pub(crate) async fn find_drive_by_name(
     graph: &GraphClient,
     site_id: &str,
     name: &str,
+    in_url: bool,
 ) -> Result<Drive> {
-    let drives = list_drives(graph, site_id).await?;
-    let lower = name.to_ascii_lowercase();
-    drives
-        .iter()
-        .find(|d| d.name.to_ascii_lowercase() == lower)
-        .cloned()
-        .ok_or_else(|| {
-            let available = drives
-                .iter()
-                .map(|d| d.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            CliError::NotFound(format!(
-                "drive (library) '{name}' not found on this site. Available: {available}"
-            ))
-        })
+    pick_drive(&list_drives(graph, site_id).await?, name, in_url)
 }
 
 /// Get an item with the `@microsoft.graph.downloadUrl` field populated.
@@ -385,6 +424,7 @@ mod tests {
             name: "Documents".into(),
             drive_type: "documentLibrary".into(),
             root_folder: None,
+            web_url: None,
         }
     }
 
@@ -551,5 +591,54 @@ mod tests {
         );
         assert_eq!(encode_path_segments(""), "");
         assert_eq!(encode_path_segments("a/b/c"), "a/b/c");
+    }
+
+    fn graph_drive(id: &str, name: &str, web_url: &str) -> Drive {
+        serde_json::from_value(serde_json::json!({"id": id, "name": name, "webUrl": web_url}))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_library_is_found_by_its_url_name_as_well_as_its_title() {
+        let site = "https://contoso.sharepoint.com/sites/Marketing";
+        let drives = [
+            graph_drive("D1", "Documents", &format!("{site}/Shared%20Documents")),
+            graph_drive("D2", "Archive", &format!("{site}/Old%20Stuff/?web=1")),
+        ];
+        for in_url in [false, true] {
+            let id = |name: &str| pick_drive(&drives, name, in_url).map(|d| d.id);
+            assert_eq!(id("documents").unwrap(), "D1");
+            assert_eq!(id("Shared Documents").unwrap(), "D1");
+            assert_eq!(id("shared documents").unwrap(), "D1");
+            assert_eq!(id("Old Stuff").unwrap(), "D2");
+            let err = id("Shared").unwrap_err().to_string();
+            assert!(err.contains("Available: Documents, Archive"), "{err}");
+        }
+
+        // REST reports the server-relative root folder, already decoded.
+        let rest = Drive {
+            id: "L1".into(),
+            name: "Documents".into(),
+            drive_type: "documentLibrary".into(),
+            root_folder: Some("/sites/Marketing/Shared Documents".into()),
+            web_url: None,
+        };
+        assert_eq!(
+            pick_drive(&[rest], "Shared Documents", true).unwrap().id,
+            "L1"
+        );
+    }
+
+    /// When one library's URL segment is another's title, a URL means the
+    /// segment and a shorthand reference means the title.
+    #[test]
+    fn a_url_prefers_the_url_name_and_shorthand_the_title() {
+        let site = "https://contoso.sharepoint.com/sites/Marketing";
+        let drives = [
+            graph_drive("D1", "Documents", &format!("{site}/Reports")),
+            graph_drive("D2", "Reports", &format!("{site}/Reports2")),
+        ];
+        assert_eq!(pick_drive(&drives, "Reports", false).unwrap().id, "D2");
+        assert_eq!(pick_drive(&drives, "Reports", true).unwrap().id, "D1");
     }
 }

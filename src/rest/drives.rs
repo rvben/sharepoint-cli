@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer};
 use super::{RestClient, odata_path_literal};
 use crate::error::{CliError, Result};
 use crate::graph::drives::{
-    Drive, DriveItem, File, Folder, ListChildrenResult, ParentReference, Root,
+    Drive, DriveItem, File, Folder, ListChildrenResult, ParentReference, Root, pick_drive,
 };
 use crate::graph::sites::Site;
 
@@ -106,6 +106,7 @@ pub(crate) async fn list_drives(client: &RestClient, site: &Site) -> Result<Vec<
             name: l.title,
             drive_type: drive_type(l.base_template).into(),
             root_folder: Some(l.root_folder.server_relative_url),
+            web_url: None,
         })
         .collect())
 }
@@ -114,22 +115,9 @@ pub(crate) async fn find_drive_by_name(
     client: &RestClient,
     site: &Site,
     name: &str,
+    in_url: bool,
 ) -> Result<Drive> {
-    let drives = list_drives(client, site).await?;
-    drives
-        .iter()
-        .find(|d| d.name.eq_ignore_ascii_case(name))
-        .cloned()
-        .ok_or_else(|| {
-            let available = drives
-                .iter()
-                .map(|d| d.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            CliError::NotFound(format!(
-                "drive (library) '{name}' not found on this site. Available: {available}"
-            ))
-        })
+    pick_drive(&list_drives(client, site).await?, name, in_url)
 }
 
 /// Server-relative URL for `path` inside `drive`.
@@ -321,6 +309,7 @@ mod tests {
             name: "Documents".into(),
             drive_type: "documentLibrary".into(),
             root_folder: Some("/sites/M/Shared Documents".into()),
+            web_url: None,
         }
     }
 

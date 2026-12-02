@@ -27,6 +27,9 @@ pub enum SiteRef {
 pub struct ParsedRef {
     pub site: SiteRef,
     pub library: Option<String>,
+    /// Whether `library` came from a URL path, where it is the library's URL
+    /// segment (`Shared Documents`) rather than its title (`Documents`).
+    pub library_in_url: bool,
     pub path: String,
 }
 
@@ -118,6 +121,7 @@ fn parse_url(raw: &str) -> Result<ParsedRef> {
                 } else {
                     Some(library)
                 },
+                library_in_url: true,
                 path: normalize_path(&path),
             });
         }
@@ -140,6 +144,7 @@ fn parse_url(raw: &str) -> Result<ParsedRef> {
             } else {
                 Some(library)
             },
+            library_in_url: true,
             path: normalize_path(&sub),
         });
     }
@@ -163,6 +168,7 @@ fn parse_spo_uri(raw: &str) -> Result<ParsedRef> {
     Ok(ParsedRef {
         site: SiteRef::Name(percent_decode(site)),
         library: library.map(|s| percent_decode(&s)),
+        library_in_url: false,
         path: normalize_path(&percent_decode(path)),
     })
 }
@@ -193,6 +199,7 @@ pub fn parse(raw: &str, default_site_set: bool) -> Result<ParsedRef> {
         return Ok(ParsedRef {
             site: SiteRef::Default,
             library: Some(percent_decode(&library)),
+            library_in_url: false,
             path: normalize_path(&percent_decode(&path)),
         });
     }
@@ -209,6 +216,7 @@ pub fn parse(raw: &str, default_site_set: bool) -> Result<ParsedRef> {
         return Ok(ParsedRef {
             site: SiteRef::Name(percent_decode(site)),
             library: Some(percent_decode(&library)),
+            library_in_url: false,
             path: normalize_path(&percent_decode(&path)),
         });
     }
@@ -222,6 +230,7 @@ pub fn parse(raw: &str, default_site_set: bool) -> Result<ParsedRef> {
         return Ok(ParsedRef {
             site: SiteRef::Default,
             library: Some(percent_decode(&library)),
+            library_in_url: false,
             path: normalize_path(&percent_decode(&path)),
         });
     }
@@ -244,6 +253,7 @@ mod tests {
         .unwrap();
         assert!(matches!(r.site, SiteRef::Url(_)));
         assert_eq!(r.library.as_deref(), Some("Shared Documents"));
+        assert!(r.library_in_url);
         assert_eq!(r.path, "/2025/Q4.pptx");
     }
 
@@ -282,6 +292,7 @@ mod tests {
         let r = parse("Marketing:Shared Documents/2025/plan.pptx", false).unwrap();
         assert_eq!(r.site, SiteRef::Name("Marketing".into()));
         assert_eq!(r.library.as_deref(), Some("Shared Documents"));
+        assert!(!r.library_in_url);
         assert_eq!(r.path, "/2025/plan.pptx");
     }
 
