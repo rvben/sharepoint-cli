@@ -136,6 +136,8 @@ async fn find_parenthesises_query_so_or_stays_in_library() {
     let v = find(&server, dir.path(), &["--query", "a OR b"]);
     assert_eq!(v["total"], 1);
     assert_eq!(v["items"][0]["path"], "/a.txt");
+    // The result carries no Size: unknown, not zero bytes.
+    assert!(v["items"][0]["size"].is_null(), "{v}");
 }
 
 #[tokio::test]

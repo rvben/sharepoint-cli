@@ -22,8 +22,10 @@ pub(crate) struct Drive {
 pub(crate) struct DriveItem {
     pub(crate) id: String,
     pub(crate) name: String,
+    /// `None` when the service did not report a size (a REST folder, a search
+    /// result without one).
     #[serde(default)]
-    pub(crate) size: u64,
+    pub(crate) size: Option<u64>,
     #[serde(rename = "eTag", default)]
     pub(crate) etag: Option<String>,
     #[serde(rename = "webUrl", default)]
@@ -391,7 +393,7 @@ mod tests {
         let item = DriveItem {
             id: "I1".into(),
             name: "plan.pptx".into(),
-            size: 100,
+            size: Some(100),
             etag: Some("\"abc\"".into()),
             web_url: Some("https://example".into()),
             created: Some("2025-01-01T00:00:00Z".into()),
@@ -423,7 +425,7 @@ mod tests {
         let item = DriveItem {
             id: "I1".into(),
             name: "f".into(),
-            size: 0,
+            size: Some(0),
             etag: None,
             web_url: None,
             created: None,
@@ -445,7 +447,7 @@ mod tests {
         DriveItem {
             id: "I1".into(),
             name: name.into(),
-            size: 0,
+            size: Some(0),
             etag: None,
             web_url: None,
             created: None,
@@ -517,6 +519,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(known_full_path(&item, "D1").as_deref(), Some("/"));
+    }
+
+    #[test]
+    fn a_missing_size_is_unknown_not_zero() {
+        let item: DriveItem =
+            serde_json::from_value(serde_json::json!({"id": "I", "name": "a.txt", "file": {}}))
+                .unwrap();
+        let v = canonical_json(&item, &fake_site(), &fake_drive(), false);
+        assert!(v["size"].is_null(), "{v}");
+        let item: DriveItem = serde_json::from_value(
+            serde_json::json!({"id": "I", "name": "e.txt", "size": 0, "file": {}}),
+        )
+        .unwrap();
+        let v = canonical_json(&item, &fake_site(), &fake_drive(), false);
+        assert_eq!(v["size"], 0);
     }
 
     #[test]

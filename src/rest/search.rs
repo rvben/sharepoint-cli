@@ -66,7 +66,7 @@ pub(crate) async fn search(
                     .map(|id| id.trim_matches(|c| c == '{' || c == '}').to_string())
                     .unwrap_or_default(),
                 name,
-                size: r.get("Size").and_then(|s| s.parse().ok()).unwrap_or(0),
+                size: r.get("Size").and_then(|s| s.parse().ok()),
                 etag: None,
                 web_url: Some(full),
                 created: None,

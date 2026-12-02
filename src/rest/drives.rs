@@ -53,8 +53,9 @@ struct RestFile {
     name: String,
     #[serde(rename = "ServerRelativeUrl")]
     server_relative_url: String,
+    /// None when the response leaves it out: an unknown size, not zero.
     #[serde(rename = "Length", default, deserialize_with = "de_lenient_u64")]
-    length: u64,
+    length: Option<u64>,
     #[serde(rename = "ETag", default)]
     etag: Option<String>,
     #[serde(rename = "TimeCreated", default)]
@@ -63,17 +64,19 @@ struct RestFile {
     time_last_modified: Option<String>,
 }
 
-/// SharePoint returns `Length` as a JSON string; accept string or number.
-fn de_lenient_u64<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<u64, D::Error> {
+/// SharePoint returns `Length` as a JSON string; accept string, number or
+/// null.
+fn de_lenient_u64<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<u64>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum N {
         S(String),
         U(u64),
     }
-    match N::deserialize(d)? {
-        N::U(n) => Ok(n),
-        N::S(s) => s.parse().map_err(serde::de::Error::custom),
+    match Option::<N>::deserialize(d)? {
+        None => Ok(None),
+        Some(N::U(n)) => Ok(Some(n)),
+        Some(N::S(s)) => s.parse().map(Some).map_err(serde::de::Error::custom),
     }
 }
 
@@ -184,7 +187,7 @@ fn folder_item(client: &RestClient, drive: &Drive, f: RestFolder) -> DriveItem {
         web_url: Some(client.public_url(&f.server_relative_url)),
         id: f.unique_id,
         name: f.name,
-        size: 0,
+        size: None,
         etag: None,
         created: f.time_created,
         modified: f.time_last_modified,
@@ -377,7 +380,20 @@ mod tests {
             r#"{"UniqueId":"U","Name":"a","ServerRelativeUrl":"/x/a","Length":"42"}"#,
         )
         .unwrap();
-        assert_eq!(f.length, 42);
+        assert_eq!(f.length, Some(42));
+    }
+
+    #[test]
+    fn a_missing_file_length_is_unknown_not_zero() {
+        let parse = |length: &str| -> Option<u64> {
+            let json =
+                format!(r#"{{"UniqueId":"U","Name":"a","ServerRelativeUrl":"/x/a"{length}}}"#);
+            serde_json::from_str::<RestFile>(&json).unwrap().length
+        };
+        assert_eq!(parse(""), None);
+        assert_eq!(parse(r#","Length":null"#), None);
+        assert_eq!(parse(r#","Length":"0""#), Some(0));
+        assert_eq!(parse(r#","Length":7"#), Some(7));
     }
 
     #[test]

@@ -32,7 +32,7 @@ fn item(id: &str, name: &str, folder: bool) -> DriveItem {
     DriveItem {
         id: id.into(),
         name: name.into(),
-        size: if folder { 0 } else { 2048 },
+        size: Some(if folder { 0 } else { 2048 }),
         etag: None,
         web_url: Some(format!(
             "https://contoso.sharepoint.com/sites/Marketing/{name}"
@@ -1483,7 +1483,7 @@ fn quitting_during_a_download_needs_y_to_confirm() {
     let mut app = app_at(Location::home());
     app.download = Some(DownloadStatus {
         name: "big.bin".into(),
-        size: 10,
+        size: Some(10),
         progress: Arc::new(AtomicU64::new(0)),
     });
     // A listing error from earlier must not hide the confirmation.
@@ -1539,7 +1539,7 @@ fn declining_to_quit_does_nothing_else() {
     load_plans_pages(&mut app, 1);
     app.download = Some(DownloadStatus {
         name: "big.bin".into(),
-        size: 10,
+        size: Some(10),
         progress: Arc::new(AtomicU64::new(0)),
     });
     for key in [KeyCode::Esc, KeyCode::Char('j'), KeyCode::Enter] {
@@ -1565,7 +1565,7 @@ fn a_download_ending_while_quit_is_asked_keeps_the_question() {
     for (answer, quits) in [(KeyCode::Char('y'), true), (KeyCode::Char('j'), false)] {
         app.download = Some(DownloadStatus {
             name: "big.bin".into(),
-            size: 10,
+            size: Some(10),
             progress: Arc::new(AtomicU64::new(0)),
         });
         assert!(matches!(press(&mut app, KeyCode::Char('q')), Action::None));
@@ -1624,7 +1624,7 @@ fn a_terminal_too_small_to_draw_only_quits() {
     // While a download runs, the warning carries the quit confirmation.
     app.download = Some(DownloadStatus {
         name: "hello.txt".into(),
-        size: 37,
+        size: Some(37),
         progress: Arc::new(AtomicU64::new(0)),
     });
     render(&mut app, 15, 6);
@@ -1640,7 +1640,7 @@ fn a_finished_download_reports_where_it_went() {
     let mut app = app_at(Location::home());
     app.download = Some(DownloadStatus {
         name: "a.txt".into(),
-        size: 3,
+        size: Some(3),
         progress: Arc::new(AtomicU64::new(3)),
     });
     app.notice = "3 items".into();
@@ -2193,7 +2193,7 @@ fn renders_download_progress() {
     let mut app = app_at(Location::home());
     app.download = Some(DownloadStatus {
         name: "big.bin".into(),
-        size: 4 * 1024 * 1024,
+        size: Some(4 * 1024 * 1024),
         progress: Arc::new(AtomicU64::new(1024 * 1024)),
     });
     let screen = render(&mut app, 100, 20);
@@ -2210,6 +2210,35 @@ fn renders_download_progress() {
             .any(|l| l.contains(" ↓ a-very-long-") && l.contains("… 1.0 MB / 4.0 MB (25%)")),
         "{screen}"
     );
+}
+
+#[test]
+fn an_unknown_size_is_never_shown_as_zero() {
+    let mut app = app_at(Location::home());
+    documents_root(&mut app);
+    press(&mut app, KeyCode::Char('G'));
+    let Some(Row::Item { item, .. }) = app.rows.get_mut(app.selected) else {
+        panic!("expected an item");
+    };
+    item.size = None;
+    let screen = render(&mut app, 120, 32);
+    assert!(screen.contains("size unknown"), "{screen}");
+    assert!(
+        screen
+            .lines()
+            .any(|l| l.contains("Size") && l.contains("unknown") && !l.contains("bytes")),
+        "{screen}"
+    );
+    assert!(!screen.contains("0 B"), "{screen}");
+
+    app.download = Some(DownloadStatus {
+        name: "big.bin".into(),
+        size: None,
+        progress: Arc::new(AtomicU64::new(1024 * 1024)),
+    });
+    let screen = render(&mut app, 120, 32);
+    assert!(screen.contains("big.bin 1.0 MB "), "{screen}");
+    assert!(!screen.contains('%'), "{screen}");
 }
 
 #[test]
@@ -2275,7 +2304,7 @@ async fn a_dropped_download_leaves_nothing_behind() {
             drive: drive("drive-d", "Documents"),
             path: "/big.bin".into(),
             name: "big.bin".into(),
-            size: 1024,
+            size: Some(1024),
         },
         out.path().join("big.bin"),
     );

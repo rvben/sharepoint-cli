@@ -175,7 +175,10 @@ async fn ls(
                     .collect::<String>();
                 rt.out.print_data(&format!(
                     "{:<name_w$}  {:<6}  {:>10}  {:<16}",
-                    it.name, kind, it.size, modified_short
+                    it.name,
+                    kind,
+                    display_size(it.size),
+                    modified_short
                 ));
             }
             rt.out.print_message(&format!("({} item(s))", items.len()));
@@ -263,7 +266,10 @@ async fn ls(
                 .collect::<String>();
             rt.out.print_data(&format!(
                 "{:<name_w$}  {:<6}  {:>10}  {:<16}",
-                it.name, kind, it.size, modified_short
+                it.name,
+                kind,
+                display_size(it.size),
+                modified_short
             ));
         }
         rt.out.print_message(&format!("({} item(s))", items.len()));
@@ -534,6 +540,11 @@ async fn find(
 
 /// Filter a JSON object to only include the specified fields.
 /// When `fields` is empty, return the object unchanged.
+/// A size column cell: the byte count, or `-` when the service reported none.
+fn display_size(size: Option<u64>) -> String {
+    size.map_or_else(|| "-".to_string(), |bytes| bytes.to_string())
+}
+
 fn filter_fields(mut value: serde_json::Value, fields: &[String]) -> serde_json::Value {
     if fields.is_empty() {
         return value;

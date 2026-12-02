@@ -250,7 +250,7 @@ fn row_note(row: &Row) -> String {
         Row::Site(site) => safe(&site.web_url),
         Row::Library(drive) => safe(&drive.drive_type),
         Row::Item { item, .. } if item.folder.is_some() => String::new(),
-        Row::Item { item, .. } => human_size(item.size),
+        Row::Item { item, .. } => item.size.map_or_else(|| "size unknown".into(), human_size),
     }
 }
 
@@ -375,11 +375,11 @@ fn detail_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
                 if folder { "folder" } else { "file" }.into(),
             ));
             if !folder {
-                lines.push(field(
-                    theme,
-                    "Size",
-                    format!("{} ({} bytes)", human_size(item.size), item.size),
-                ));
+                let size = match item.size {
+                    Some(bytes) => format!("{} ({bytes} bytes)", human_size(bytes)),
+                    None => "unknown".into(),
+                };
+                lines.push(field(theme, "Size", size));
             }
             if let Some(modified) = &item.modified {
                 lines.push(field(theme, "Modified", safe(modified)));
@@ -436,8 +436,14 @@ fn draw_detail(frame: &mut Frame, app: &mut App, theme: &Theme, area: Rect, full
 /// How far a download has come, as the footer shows it.
 pub(super) fn progress_text(dl: &DownloadStatus) -> String {
     let done = dl.progress.load(Ordering::Relaxed);
-    match (done.min(dl.size) * 100).checked_div(dl.size) {
-        Some(pct) => format!("{} / {} ({pct}%)", human_size(done), human_size(dl.size)),
+    // Without a known, non-zero total there is no fraction to show.
+    match dl.size.filter(|&total| total > 0) {
+        Some(total) => format!(
+            "{} / {} ({}%)",
+            human_size(done),
+            human_size(total),
+            u128::from(done.min(total)) * 100 / u128::from(total)
+        ),
         None => human_size(done),
     }
 }

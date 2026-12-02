@@ -292,13 +292,13 @@ struct DownloadPlan {
     drive: Drive,
     path: String,
     name: String,
-    size: u64,
+    size: Option<u64>,
 }
 
 struct Download {
     name: String,
     dest: PathBuf,
-    size: u64,
+    size: Option<u64>,
     progress: Arc<AtomicU64>,
     task: JoinHandle<Result<u64>>,
 }
@@ -427,7 +427,8 @@ struct App {
 #[derive(Clone, Debug)]
 struct DownloadStatus {
     name: String,
-    size: u64,
+    /// `None` when the service did not report the file's size.
+    size: Option<u64>,
     progress: Arc<AtomicU64>,
 }
 

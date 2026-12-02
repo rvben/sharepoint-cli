@@ -308,7 +308,7 @@ pub fn run(command_filter: Option<&str>) -> crate::error::Result<()> {
                             {"name": "id", "type": "string"},
                             {"name": "name", "type": "string"},
                             {"name": "kind", "type": "string"},
-                            {"name": "size", "type": "integer"},
+                            {"name": "size", "type": "integer | null"},
                             {"name": "modified", "type": "string | null"},
                             {"name": "download_url", "type": "string | null"},
                             {"name": "site", "type": "object"},

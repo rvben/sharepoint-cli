@@ -83,6 +83,8 @@ async fn ls_lists_folders_and_files_and_hides_forms() {
     assert_eq!(v["total"], 3);
     assert_eq!(v["items"][0]["kind"], "folder");
     assert_eq!(v["items"][0]["path"], "/Plans");
+    // REST reports no size for a folder: unknown, not zero bytes.
+    assert!(v["items"][0]["size"].is_null(), "{v}");
     assert_eq!(v["items"][1]["path"], "/a.txt");
     assert_eq!(v["items"][1]["size"], 5);
     assert_eq!(v["items"][1]["drive"]["name"], "Documents");
@@ -135,4 +137,65 @@ async fn ls_limit_then_page_resumes_mid_folder() {
     assert_eq!(v2["total"], 3);
     assert_eq!(v2["items"][0]["name"], "b.txt");
     assert!(v2["next"].is_null());
+}
+
+#[tokio::test]
+async fn ls_table_shows_an_unknown_size_as_a_dash() {
+    let server = MockServer::start().await;
+    mount_web(&server).await;
+    mount_lists(&server).await;
+    mount_root_children(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = sharepoint(&server, dir.path())
+        .args(["--output", "text", "files", "ls", LIBRARY_REF])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let table = String::from_utf8(out).unwrap();
+    let cells = |name: &str| -> Vec<String> {
+        let line = table
+            .lines()
+            .find(|l| l.starts_with(name))
+            .unwrap_or_else(|| panic!("no row for {name}: {table}"));
+        line.split_whitespace().map(String::from).collect()
+    };
+    assert_eq!(cells("Plans")[..3], ["Plans", "folder", "-"], "{table}");
+    assert_eq!(cells("a.txt")[..3], ["a.txt", "file", "5"], "{table}");
+}
+
+#[tokio::test]
+async fn ls_reports_a_file_without_a_length_as_unknown_size() {
+    let server = MockServer::start().await;
+    mount_web(&server).await;
+    mount_lists(&server).await;
+    let folder = "/sites/Marketing/_api/web/GetFolderByServerRelativePath(decodedurl='/sites/Marketing/Shared%20Documents')";
+    Mock::given(method("GET"))
+        .and(path(format!("{folder}/Folders")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"value": []})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{folder}/Files")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"value": [
+            {"UniqueId": "I1", "Name": "missing.txt", "ServerRelativeUrl": "/sites/Marketing/Shared Documents/missing.txt"},
+            {"UniqueId": "I2", "Name": "zero.txt", "ServerRelativeUrl": "/sites/Marketing/Shared Documents/zero.txt",
+             "Length": "0"}
+        ]})))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = sharepoint(&server, dir.path())
+        .args(["--output", "json", "files", "ls", LIBRARY_REF])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["items"][0]["name"], "missing.txt", "{v}");
+    assert!(v["items"][0]["size"].is_null(), "{v}");
+    assert_eq!(v["items"][1]["name"], "zero.txt", "{v}");
+    assert_eq!(v["items"][1]["size"], 0, "{v}");
 }
