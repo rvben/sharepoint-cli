@@ -1867,16 +1867,37 @@ fn a_library_without_an_address_has_no_reference() {
 }
 
 #[test]
-fn the_root_site_has_no_reference() {
+fn the_root_site_has_a_reference_but_nothing_in_it_does() {
     let root = site("root", "Contoso", "https://contoso.sharepoint.com/");
-    assert!(cli_reference(&root, None, "").is_none());
-    assert!(cli_reference(&root, Some(&drive("d", "Documents")), "/a.txt").is_none());
+    assert_eq!(
+        cli_reference(&root, None, "").as_deref(),
+        Some("https://contoso.sharepoint.com")
+    );
+    let documents = drive("d", "Documents");
+    assert!(cli_reference(&root, Some(&documents), "").is_none());
+    assert!(cli_reference(&root, Some(&documents), "/a.txt").is_none());
 
     let mut app = app_at(Location::home());
     let first = app.first_request();
-    answer(&mut app, Action::Fetch(first), vec![Row::Site(root)]);
+    answer(
+        &mut app,
+        Action::Fetch(first),
+        vec![Row::Site(root.clone())],
+    );
+    assert!(matches!(
+        press(&mut app, KeyCode::Char('y')),
+        Action::Copy(reference) if reference == "https://contoso.sharepoint.com"
+    ));
+
+    let mut app = app_at(Location::Libraries { site: root });
+    let first = app.first_request();
+    answer(
+        &mut app,
+        Action::Fetch(first),
+        vec![Row::Library(documents)],
+    );
     assert!(matches!(press(&mut app, KeyCode::Char('y')), Action::None));
-    assert!(app.notice.contains("root site"));
+    assert!(app.notice.contains("top-level sites"), "{}", app.notice);
 }
 
 /// A search result without a parent path has no known location: nothing
@@ -2333,24 +2354,7 @@ async fn a_dropped_download_leaves_nothing_behind() {
         .mount(&server)
         .await;
     let state = tempfile::tempdir().unwrap();
-    let cfg = crate::config::ResolvedConfig {
-        profile_name: "default".into(),
-        tenant_id: Some("t".into()),
-        client_id: Some("c".into()),
-        default_site: None,
-        read_only: true,
-        site_aliases: Default::default(),
-        graph_endpoint: server.uri(),
-        login_endpoint: "https://login.example".into(),
-        debug_http: false,
-        access_token_override: Some("FAKE".into()),
-        refresh_token_seed: None,
-        backend: BackendKind::Graph,
-        rest: Default::default(),
-    };
-    let backend = Arc::new(Backend::Graph(crate::graph::GraphClient::new(
-        crate::auth::AuthContext::new(cfg, state.path().join("tokens.json")),
-    )));
+    let backend = Arc::new(graph_backend(&server, state.path()));
     let out = tempfile::tempdir().unwrap();
     let download = spawn_download(
         &backend,
@@ -2501,4 +2505,71 @@ fn wide_characters_are_fitted_by_column() {
             "width {width}: {screen}"
         );
     }
+}
+
+/// A Graph-backed configuration pointed at `server`.
+fn graph_config(server: &wiremock::MockServer) -> crate::config::ResolvedConfig {
+    crate::config::ResolvedConfig {
+        profile_name: "default".into(),
+        tenant_id: Some("t".into()),
+        client_id: Some("c".into()),
+        default_site: None,
+        read_only: true,
+        site_aliases: Default::default(),
+        graph_endpoint: server.uri(),
+        login_endpoint: "https://login.example".into(),
+        debug_http: false,
+        access_token_override: Some("FAKE".into()),
+        refresh_token_seed: None,
+        backend: BackendKind::Graph,
+        rest: Default::default(),
+    }
+}
+
+fn graph_backend(server: &wiremock::MockServer, state: &std::path::Path) -> Backend {
+    Backend::Graph(crate::graph::GraphClient::new(
+        crate::auth::AuthContext::new(graph_config(server), state.join("tokens.json")),
+    ))
+}
+
+/// The tenant's root site URL opens that site's libraries.
+#[tokio::test]
+async fn a_tenant_root_url_starts_at_the_root_sites_libraries() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/sites/contoso.sharepoint.com"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "site-root",
+            "displayName": "Communication site",
+            "webUrl": "https://contoso.sharepoint.com"
+        })))
+        .mount(&server)
+        .await;
+    let state = tempfile::tempdir().unwrap();
+    let rt = crate::cli::Runtime {
+        out: crate::output::OutputConfig {
+            json: false,
+            quiet: true,
+        },
+        cfg: graph_config(&server),
+        config_file: Default::default(),
+        config_path: state.path().join("config.toml"),
+        cache_path: state.path().join("tokens.json"),
+        session_path: state.path().join("session.json"),
+    };
+    let backend = graph_backend(&server, state.path());
+
+    let (location, wanted, notice) =
+        start_location(&rt, &backend, Some("https://contoso.sharepoint.com/"))
+            .await
+            .unwrap();
+    match location {
+        Location::Libraries { site } => assert_eq!(site.id, "site-root"),
+        _ => panic!("expected the root site's libraries"),
+    }
+    assert!(wanted.is_none());
+    assert!(notice.is_none());
 }

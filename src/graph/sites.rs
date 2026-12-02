@@ -78,8 +78,13 @@ pub(crate) async fn get_by_url(graph: &GraphClient, url: &str) -> Result<Site> {
     let host = parsed
         .host_str()
         .ok_or_else(|| CliError::Input(format!("site URL has no host: {url}")))?;
-    let path = parsed.path().trim_start_matches('/');
-    let api_path = format!("/sites/{host}:/{path}");
+    let path = parsed.path().trim_matches('/');
+    // Graph addresses the tenant's root site by host name alone.
+    let api_path = if path.is_empty() {
+        format!("/sites/{host}")
+    } else {
+        format!("/sites/{host}:/{path}")
+    };
     graph.get_json::<Site>(&api_path).await
 }
 

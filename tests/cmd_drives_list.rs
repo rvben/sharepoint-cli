@@ -72,6 +72,44 @@ async fn drives_list_returns_libraries_for_site_url() {
         .stdout(contains("Reports"));
 }
 
+/// The tenant's root site, by the host name Graph addresses it with.
+#[tokio::test]
+async fn drives_list_returns_libraries_for_the_tenant_root_url() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/sites/contoso.sharepoint.com"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "ROOT",
+            "displayName": "Communication site",
+            "webUrl": "https://contoso.sharepoint.com"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sites/ROOT/drives"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "value": [{"id": "D1", "name": "Documents", "driveType": "documentLibrary"}]
+        })))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    for url in [
+        "https://contoso.sharepoint.com",
+        "https://contoso.sharepoint.com/",
+    ] {
+        support::isolated_command(dir.path())
+            .env("SHAREPOINT_TENANT_ID", "contoso")
+            .env("SHAREPOINT_CLIENT_ID", "client-1")
+            .env("SHAREPOINT_ACCESS_TOKEN", "FAKE")
+            .env("MICROSOFT_GRAPH_ENDPOINT", server.uri())
+            .args(["--output", "json", "drives", "list", url])
+            .assert()
+            .success()
+            .stdout(contains("\"D1\""));
+    }
+}
+
 #[tokio::test]
 async fn drives_list_accepts_spo_uri() {
     let server = MockServer::start().await;

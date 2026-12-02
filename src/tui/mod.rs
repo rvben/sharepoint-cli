@@ -1041,9 +1041,9 @@ impl App {
                     self.notice = match self.selected_row() {
                         Some(Row::Item { path: None, .. }) => UNPLACED.into(),
                         Some(_) if unaddressed => NO_LIBRARY_ADDRESS.into(),
-                        Some(_) => {
-                            "No CLI reference for this row: the root site has no site path".into()
-                        }
+                        Some(_) => "No CLI reference for this row: references reach libraries \
+                                    only on top-level sites"
+                            .into(),
                         None => "Nothing selected".into(),
                     };
                     Action::None
@@ -1280,8 +1280,10 @@ impl Wanted {
 }
 
 /// A reference the other commands accept for this site, library or item, or
-/// `None` when the site has no `/sites/`, `/teams/` or `/personal/` path (the
-/// tenant root site), which URL references cannot address.
+/// `None` when the reference would not lead back here: a URL reference names
+/// a library only on a site directly under `/sites/`, `/teams/` or
+/// `/personal/`, so the tenant root site and nested subsites have none for
+/// their libraries and items.
 fn cli_reference(site: &Site, drive: Option<&Drive>, path: &str) -> Option<String> {
     let site_url = site.web_url.trim_end_matches('/');
     let mut reference = site_url.to_string();

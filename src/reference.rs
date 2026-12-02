@@ -179,6 +179,16 @@ fn parse_url(raw: &str) -> Result<ParsedRef> {
         });
     }
 
+    // The tenant's root site, `https://<host>/`, names a site and nothing in it.
+    if path.trim_matches('/').is_empty() {
+        return Ok(ParsedRef {
+            site: SiteRef::Url(format!("{}://{host}", parsed.scheme())),
+            library: None,
+            library_in_url: true,
+            path: String::new(),
+        });
+    }
+
     Err(CliError::Input(format!(
         "URL does not look like a SharePoint site reference: {raw}"
     )))
@@ -359,6 +369,26 @@ mod tests {
     #[test]
     fn rejects_non_sharepoint_url() {
         assert!(parse("https://example.com/x", false).is_err());
+    }
+
+    #[test]
+    fn a_tenant_root_url_names_the_root_site() {
+        for raw in [
+            "https://contoso.sharepoint.com",
+            "https://contoso.sharepoint.com/",
+            "https://contoso.sharepoint.com//",
+        ] {
+            let r = parse(raw, false).unwrap();
+            assert_eq!(
+                r.site,
+                SiteRef::Url("https://contoso.sharepoint.com".into()),
+                "{raw}"
+            );
+            assert_eq!(r.library, None, "{raw}");
+            assert_eq!(r.path, "", "{raw}");
+        }
+        // A path under the root is not a site this parser can place.
+        assert!(parse("https://contoso.sharepoint.com/Shared%20Documents", false).is_err());
     }
 
     /// A library's view page without an `id` is the library itself.
