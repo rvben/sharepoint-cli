@@ -241,8 +241,9 @@ sharepoint --profile work doctor
   `SHAREPOINT_BROWSER_PROFILE`, see [reusing a sign-in](#reusing-a-sign-in)),
   waits up to five minutes for you to finish signing in, then closes it. Set `SHAREPOINT_BROWSER` to pick one
   explicitly.
-- A snap-packaged Chromium (the default `chromium` on Ubuntu) won't work: its
-  private `/tmp` hides the browser's DevTools port file from the CLI. Point
+- A snap-packaged Chromium (the default `chromium` on Ubuntu) is confined to
+  its own `/tmp` and home directory, which the throwaway profile and a kept
+  one may lie outside of. If sign-in fails with it, point
   `SHAREPOINT_BROWSER` at a non-snap Chrome, Chromium or Edge instead.
 - The session is stored per host in `sessions.json` in the cache directory
   above, with mode 0600 on Unix. When it expires, run
@@ -285,10 +286,12 @@ sharepoint auth login    # later: no prompts while the Microsoft session lasts
   owned by another user or one that other users can open. Access control
   lists are not checked; on Windows the directory keeps the permissions it
   inherits, which in your user profile are normally private to you.
-- While `auth login` runs, the browser's DevTools port listens on 127.0.0.1,
-  with or without a kept profile. On a machine shared with other users, any
-  local account can connect to it during that time and read the browser's
-  cookies, so sign in there only on a machine you trust.
+- On Linux and macOS, `auth login` talks to the browser over a pipe only the
+  two of them hold, so no other program can reach the sign-in. On Windows the
+  browser's DevTools port listens on 127.0.0.1 while `auth login` runs, with or
+  without a kept profile; on a machine shared with other users, any local
+  account can connect to it during that time and read the browser's cookies,
+  so sign in there only on a machine you trust.
 - Use the same browser for every tool that shares the directory (set
   `SHAREPOINT_BROWSER`). Chrome and Edge encrypt cookies differently, so a
   profile written by one is not signed in for the other.

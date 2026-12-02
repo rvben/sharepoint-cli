@@ -190,15 +190,141 @@ async fn login_with_missing_browser_is_input_error() {
         .stderr(predicates::str::contains("missing-browser"));
 }
 
+/// Writes `script` as an executable stand-in browser in `dir`.
+#[cfg(unix)]
+fn fake_browser(dir: &std::path::Path, script: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let browser = dir.join("fake-browser");
+    std::fs::write(&browser, script).unwrap();
+    std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
+    browser
+}
+
 /// A stand-in browser that exits at once without opening DevTools, as a
 /// Chromium does when another instance already holds its profile.
 #[cfg(unix)]
 fn exiting_browser(dir: &std::path::Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let browser = dir.join("fake-browser");
-    std::fs::write(&browser, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
-    browser
+    fake_browser(dir, "#!/bin/sh\nexit 0\n")
+}
+
+/// A stand-in browser speaking DevTools over `--remote-debugging-pipe`: it
+/// reads NUL-terminated commands on fd 3 and answers each on fd 4, after an
+/// unrelated event the CLI must skip. `Storage.getCookies` is answered with
+/// `cookies` (a JSON array), and `on_close` runs once `Browser.close` is
+/// answered; `$d` is the profile directory.
+#[cfg(unix)]
+fn pipe_browser(dir: &std::path::Path, cookies: &str, on_close: &str) -> std::path::PathBuf {
+    fake_browser(
+        dir,
+        &format!(
+            r#"#!/bin/bash
+for a; do case $a in --user-data-dir=*) d=${{a#--user-data-dir=}};; --remote-debugging-pipe) pipe=1;; esac; done
+[ "$pipe" = 1 ] || exit 9
+re='"id":([0-9]+)'
+while IFS= read -r -d '' msg <&3; do
+  [[ $msg =~ $re ]] || exit 8
+  id=${{BASH_REMATCH[1]}}
+  printf '{{"method":"Target.targetCreated","params":{{}}}}\0' >&4
+  case $msg in
+    *'"Storage.getCookies"'*) printf '{{"id":%s,"result":{{"cookies":%s}}}}\0' "$id" '{cookies}' >&4 ;;
+    *'"Browser.close"'*) printf '{{"id":%s,"result":{{}}}}\0' "$id" >&4; {on_close}; exit 0 ;;
+    *) printf '{{"id":%s,"result":{{}}}}\0' "$id" >&4 ;;
+  esac
+done
+"#
+        ),
+    )
+}
+
+#[cfg(unix)]
+const SESSION_COOKIES: &str = r#"[{"name":"FedAuth","value":"F","domain":"contoso.sharepoint.com"},{"name":"rtFa","value":"R","domain":".sharepoint.com"}]"#;
+
+#[cfg(unix)]
+async fn mount_current_user(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/_api/web/currentuser"))
+        .and(header("cookie", "FedAuth=F; rtFa=R"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "Title": "Ada",
+            "Email": "ada@contoso.com",
+            "LoginName": "i:0#.f|membership|ada@contoso.com"
+        })))
+        .mount(server)
+        .await;
+}
+
+/// Sign-in runs over the pipe the browser inherits: no DevTools port is
+/// opened, and the session the browser reports is stored.
+#[cfg(unix)]
+#[tokio::test]
+async fn login_signs_in_over_devtools_pipe() {
+    let server = MockServer::start().await;
+    mount_current_user(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    sharepoint(&server, dir.path())
+        .env(
+            "SHAREPOINT_BROWSER",
+            pipe_browser(dir.path(), SESSION_COOKIES, ":"),
+        )
+        .args(["--output", "json", "auth", "login"])
+        .timeout(std::time::Duration::from_secs(30))
+        .assert()
+        .success();
+    let sessions = std::fs::read_to_string(session_path(dir.path())).unwrap();
+    assert!(sessions.contains("FedAuth=F; rtFa=R"), "{sessions}");
+}
+
+/// Closing the browser before sign-in finishes ends the login at once, also
+/// when a process it started keeps DevTools open.
+#[cfg(unix)]
+#[tokio::test]
+async fn login_reports_browser_closed_during_sign_in_as_cancelled() {
+    for before_exit in ["", "sleep 30 &"] {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let browser = fake_browser(
+            dir.path(),
+            &format!(
+                r#"#!/bin/bash
+re='"id":([0-9]+)'
+IFS= read -r -d '' msg <&3
+[[ $msg =~ $re ]] || exit 8
+printf '{{"id":%s,"result":{{}}}}\0' "${{BASH_REMATCH[1]}}" >&4
+IFS= read -r -d '' msg <&3
+{before_exit}
+"#
+            ),
+        );
+        sharepoint(&server, dir.path())
+            .env("SHAREPOINT_BROWSER", &browser)
+            .args(["--output", "json", "auth", "login"])
+            .timeout(std::time::Duration::from_secs(15))
+            .assert()
+            .code(3)
+            .stderr(
+                predicates::str::contains("login cancelled")
+                    .and(predicates::str::contains("before its DevTools").not()),
+            );
+    }
+}
+
+/// A browser that exits while a process it started keeps DevTools open is
+/// reported at once, not after the start timeout.
+#[cfg(unix)]
+#[tokio::test]
+async fn login_reports_browser_exit_while_its_helper_holds_devtools() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let browser = fake_browser(dir.path(), "#!/bin/sh\nsleep 30 &\nexit 3\n");
+    sharepoint(&server, dir.path())
+        .env("SHAREPOINT_BROWSER", &browser)
+        .args(["--output", "json", "auth", "login"])
+        .timeout(std::time::Duration::from_secs(10))
+        .assert()
+        .code(3)
+        .stderr(predicates::str::contains(
+            "before its DevTools endpoint started",
+        ));
 }
 
 #[cfg(unix)]
@@ -264,9 +390,8 @@ async fn login_with_profile_lock(
     assert
 }
 
-/// A browser started on a profile another one holds hands its window over and
-/// exits, and until then the holder's port file cannot be told from its own;
-/// the CLI refuses before launching one.
+/// A browser started on a profile another one holds hands its window over to
+/// that browser and exits; the CLI refuses before launching one.
 #[cfg(unix)]
 #[tokio::test]
 async fn login_refuses_profile_held_by_running_browser() {
@@ -346,52 +471,6 @@ async fn login_ignores_stale_profile_lock() {
     }
 }
 
-/// A stand-in browser that writes a fresh `DevToolsActivePort` (naming a port
-/// nothing listens on) into the profile it is given, then runs `then`.
-#[cfg(unix)]
-fn browser_writing_devtools_port(dir: &std::path::Path, then: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let browser = dir.join("fake-browser");
-    std::fs::write(
-        &browser,
-        format!(
-            "#!/bin/sh\n\
-             for a; do case $a in --user-data-dir=*) d=${{a#--user-data-dir=}};; esac; done\n\
-             printf '1\\n/devtools/browser/fresh\\n' > \"$d/DevToolsActivePort\"\n\
-             {then}\n"
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
-    browser
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn login_reads_devtools_port_its_browser_writes() {
-    let server = MockServer::start().await;
-    let dir = tempfile::tempdir().unwrap();
-    let profile = private_dir(dir.path(), "sso-profile");
-    // A port file left by another browser, naming a live endpoint that is not
-    // ours: the CLI must wait for its own browser's file (port 1, refused).
-    std::fs::write(
-        profile.join("DevToolsActivePort"),
-        format!("{}\n/devtools/browser/other\n", server.address().port()),
-    )
-    .unwrap();
-    sharepoint(&server, dir.path())
-        .env(
-            "SHAREPOINT_BROWSER",
-            browser_writing_devtools_port(dir.path(), "exec sleep 30"),
-        )
-        .env("SHAREPOINT_BROWSER_PROFILE", &profile)
-        .args(["--output", "json", "auth", "login"])
-        .assert()
-        .code(3)
-        .stderr(predicates::str::contains("connect to browser DevTools"))
-        .stderr(predicates::str::contains("refused"));
-}
-
 /// A profile taken by another browser while ours starts: ours hands its window
 /// over and exits, and the CLI reports the profile in use.
 #[cfg(unix)]
@@ -426,75 +505,21 @@ async fn login_reports_profile_taken_while_its_browser_starts() {
         ));
 }
 
-/// A stand-in DevTools endpoint: serves the session cookies for `HOST` and,
-/// on `Browser.close`, answers and leaves `close-requested` in `profile` for
-/// the stand-in browser to act on.
-#[cfg(unix)]
-async fn fake_devtools(profile: std::path::PathBuf) -> u16 {
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::Message;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-        while let Some(Ok(Message::Text(text))) = ws.next().await {
-            let call: serde_json::Value = serde_json::from_str(&text).unwrap();
-            let result = match call["method"].as_str() {
-                Some("Storage.getCookies") => serde_json::json!({"cookies": [
-                    {"name": "FedAuth", "value": "F", "domain": HOST},
-                    {"name": "rtFa", "value": "R", "domain": ".sharepoint.com"},
-                ]}),
-                Some("Browser.close") => {
-                    std::fs::write(profile.join("close-requested"), "").unwrap();
-                    serde_json::json!({})
-                }
-                other => panic!("unexpected DevTools call {other:?}"),
-            };
-            let reply = serde_json::json!({"id": call["id"], "result": result});
-            ws.send(Message::Text(reply.to_string().into()))
-                .await
-                .unwrap();
-        }
-    });
-    port
-}
-
 /// A browser asked to close a kept profile is given time to finish saving it:
 /// Chrome can take several seconds, and killing it part-way loses the cookies
 /// the profile is kept for.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn login_lets_browser_finish_closing_a_kept_profile() {
-    use std::os::unix::fs::PermissionsExt;
     let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/_api/web/currentuser"))
-        .and(header("cookie", "FedAuth=F; rtFa=R"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "Title": "Ada",
-            "Email": "ada@contoso.com",
-            "LoginName": "i:0#.f|membership|ada@contoso.com"
-        })))
-        .mount(&server)
-        .await;
+    mount_current_user(&server).await;
     let dir = tempfile::tempdir().unwrap();
     let profile = private_dir(dir.path(), "sso-profile");
-    let port = fake_devtools(profile.clone()).await;
-    let browser = dir.path().join("fake-browser");
-    std::fs::write(
-        &browser,
-        format!(
-            "#!/bin/sh\n\
-             for a; do case $a in --user-data-dir=*) d=${{a#--user-data-dir=}};; esac; done\n\
-             printf '{port}\\n/devtools/browser/fake\\n' > \"$d/DevToolsActivePort\"\n\
-             while [ ! -e \"$d/close-requested\" ]; do sleep 0.1; done\n\
-             sleep 6\n\
-             : > \"$d/closed-cleanly\"\n"
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let browser = pipe_browser(
+        dir.path(),
+        SESSION_COOKIES,
+        r#"sleep 6; : > "$d/closed-cleanly""#,
+    );
     sharepoint(&server, dir.path())
         .env("SHAREPOINT_BROWSER", &browser)
         .env("SHAREPOINT_BROWSER_PROFILE", &profile)
@@ -507,9 +532,8 @@ async fn login_lets_browser_finish_closing_a_kept_profile() {
     );
 }
 
-/// A `DevToolsActivePort` already in the profile names another browser's
-/// endpoint (an earlier run's, or a live one in another tool): it is neither
-/// used nor removed.
+/// A `DevToolsActivePort` already in the profile belongs to another browser
+/// (an earlier run's, or a live one in another tool): it is left alone.
 #[cfg(unix)]
 #[tokio::test]
 async fn login_ignores_devtools_port_left_by_previous_run() {
