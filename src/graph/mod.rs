@@ -74,10 +74,9 @@ impl GraphClient {
             if let Some(b) = body.as_ref() {
                 req = req.body(b.clone());
             }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| CliError::Http(format!("graph {method} {url}: {e}")))?;
+            let resp = req.send().await.map_err(|e| {
+                CliError::Http(format!("graph {method} {url}: {}", e.without_url()))
+            })?;
 
             let status = resp.status();
             if status.is_success() {

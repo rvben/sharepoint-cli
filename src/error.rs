@@ -47,7 +47,9 @@ impl std::error::Error for CliError {}
 
 impl From<reqwest::Error> for CliError {
     fn from(err: reqwest::Error) -> Self {
-        CliError::Http(err.to_string())
+        // A redirect error names the URL it was sent to, which can be a
+        // pre-authenticated download link; callers name their own URL.
+        CliError::Http(err.without_url().to_string())
     }
 }
 

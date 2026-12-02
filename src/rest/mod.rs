@@ -153,12 +153,9 @@ impl RestClient {
         self.check_host(url)?;
         let mut attempt = 0;
         loop {
-            let resp = self
-                .http
-                .get(url)
-                .send()
-                .await
-                .map_err(|e| CliError::Http(format!("sharepoint GET {url}: {e}")))?;
+            let resp = self.http.get(url).send().await.map_err(|e| {
+                CliError::Http(format!("sharepoint GET {url}: {}", e.without_url()))
+            })?;
             let status = resp.status();
             if status.is_success() {
                 return Ok(resp);

@@ -28,7 +28,8 @@ pub async fn download_to_writer<W: AsyncWrite + Unpin>(
     let mut total: u64 = 0;
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| CliError::Http(format!("download stream: {e}")))?;
+        let bytes =
+            chunk.map_err(|e| CliError::Http(format!("download stream: {}", e.without_url())))?;
         writer
             .write_all(&bytes)
             .await
