@@ -22,42 +22,94 @@ pub(crate) struct Drive {
 }
 
 impl Drive {
-    /// The library's name as it appears in its URL, which can differ from
-    /// its display name: the `Documents` library usually lives at
-    /// `/sites/<site>/Shared Documents`.
-    pub(crate) fn url_name(&self) -> Option<String> {
+    /// The server-relative path of the library's root folder, decoded and
+    /// without a trailing `/`, such as `/sites/Marketing/Shared Documents`:
+    /// the library's address, which can differ from its display name.
+    /// `None` when the service did not give it.
+    pub(crate) fn root_path(&self) -> Option<String> {
         let path = match (&self.root_folder, &self.web_url) {
             (Some(root), _) => root.clone(),
             (None, Some(url)) => {
                 let url = url.split(['?', '#']).next().unwrap_or_default();
-                crate::reference::percent_decode(url)
+                crate::reference::percent_decode(url_path(url))
             }
             (None, None) => return None,
         };
-        path.trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .filter(|segment| !segment.is_empty())
-            .map(str::to_string)
+        let path = path.trim_end_matches('/');
+        (!path.is_empty()).then(|| path.to_string())
+    }
+
+    /// The path of the library's root folder below the site at `site_url`,
+    /// such as `Shared Documents`, or `Archive/Regional` for a library
+    /// rooted deeper: what a URL has between the site and the library's
+    /// items. `None` when the service did not give the library's address or
+    /// it does not lie below that site.
+    pub(crate) fn path_on_site(&self, site_url: &str) -> Option<String> {
+        let root = self.root_path()?;
+        let site = crate::reference::percent_decode(url_path(site_url.split(['?', '#']).next()?));
+        let site = segments(&site);
+        let root = segments(&root);
+        let below = root.len().checked_sub(site.len()).filter(|&n| n > 0)?;
+        let same = site
+            .iter()
+            .zip(&root)
+            .all(|(a, b)| a.to_lowercase() == b.to_lowercase());
+        same.then(|| root[root.len() - below..].join("/"))
     }
 }
 
-/// Picks the library a reference names, by title or by URL segment, so a
-/// link copied from the browser finds the library too. `in_url` says the name
-/// came from a URL path: the URL segment then wins over another library's
-/// title, and otherwise the title wins. Both comparisons ignore case.
-pub(crate) fn pick_drive(drives: &[Drive], name: &str, in_url: bool) -> Result<Drive> {
+/// The path of a URL, without its scheme and host; a path is its own path.
+fn url_path(url: &str) -> &str {
+    match url.split_once("://") {
+        Some((_, rest)) => rest.find('/').map_or("", |slash| &rest[slash..]),
+        None => url,
+    }
+}
+
+fn segments(path: &str) -> Vec<&str> {
+    path.split('/').filter(|s| !s.is_empty()).collect()
+}
+
+/// The library on the site at `site_url` whose root folder the leading
+/// `segments` of a URL path below that site name, ignoring case, with the
+/// number of segments its root takes. The longest root wins, so a library
+/// rooted at `Archive/Regional` is matched before one rooted at `Archive`.
+pub(crate) fn drive_at_url_path<'a>(
+    drives: &'a [Drive],
+    site_url: &str,
+    path: &[&str],
+) -> Option<(&'a Drive, usize)> {
+    let path: Vec<String> = path.iter().map(|s| s.to_lowercase()).collect();
+    drives
+        .iter()
+        .filter_map(|drive| {
+            let root = drive.path_on_site(site_url)?.to_lowercase();
+            let root = segments(&root);
+            (root.len() <= path.len() && root.iter().zip(&path).all(|(a, b)| *a == b))
+                .then_some((drive, root.len()))
+        })
+        .max_by_key(|(_, len)| *len)
+}
+
+/// Picks the library a name refers to, by title or, failing that, by the
+/// last segment of its address, so a URL segment typed as a library name
+/// finds the library too. `title_only` leaves the address out, for a name
+/// from a URL path whose address the lookup has already matched in full.
+/// Both comparisons ignore case.
+pub(crate) fn pick_drive(drives: &[Drive], name: &str, title_only: bool) -> Result<Drive> {
     let lower = name.to_lowercase();
-    let by_title = || drives.iter().find(|d| d.name.to_lowercase() == lower);
-    let by_url = || {
-        drives
-            .iter()
-            .find(|d| d.url_name().is_some_and(|u| u.to_lowercase() == lower))
+    let by_title = drives.iter().find(|d| d.name.to_lowercase() == lower);
+    let by_address = || {
+        drives.iter().find(|d| {
+            d.root_path()
+                .and_then(|root| root.rsplit('/').next().map(str::to_lowercase))
+                .is_some_and(|last| last == lower)
+        })
     };
-    let found = if in_url {
-        by_url().or_else(by_title)
+    let found = if title_only {
+        by_title
     } else {
-        by_title().or_else(by_url)
+        by_title.or_else(by_address)
     };
     found.cloned().ok_or_else(|| {
         let available = drives
@@ -150,15 +202,6 @@ pub(crate) struct Hashes {
 pub(crate) async fn list_drives(graph: &GraphClient, site_id: &str) -> Result<Vec<Drive>> {
     let first_path = format!("/sites/{site_id}/drives");
     graph.page_all(&first_path).await
-}
-
-pub(crate) async fn find_drive_by_name(
-    graph: &GraphClient,
-    site_id: &str,
-    name: &str,
-    in_url: bool,
-) -> Result<Drive> {
-    pick_drive(&list_drives(graph, site_id).await?, name, in_url)
 }
 
 /// Get an item with the `@microsoft.graph.downloadUrl` field populated.
@@ -599,46 +642,98 @@ mod tests {
     }
 
     #[test]
-    fn a_library_is_found_by_its_url_name_as_well_as_its_title() {
+    fn a_library_is_found_by_its_title_or_the_last_segment_of_its_address() {
         let site = "https://contoso.sharepoint.com/sites/Marketing";
         let drives = [
             graph_drive("D1", "Documents", &format!("{site}/Shared%20Documents")),
             graph_drive("D2", "Archive", &format!("{site}/Old%20Stuff/?web=1")),
         ];
-        for in_url in [false, true] {
-            let id = |name: &str| pick_drive(&drives, name, in_url).map(|d| d.id);
-            assert_eq!(id("documents").unwrap(), "D1");
-            assert_eq!(id("Shared Documents").unwrap(), "D1");
-            assert_eq!(id("shared documents").unwrap(), "D1");
-            assert_eq!(id("Old Stuff").unwrap(), "D2");
-            let err = id("Shared").unwrap_err().to_string();
-            assert!(err.contains("Available: Documents, Archive"), "{err}");
-        }
+        let id = |name: &str| pick_drive(&drives, name, false).map(|d| d.id);
+        assert_eq!(id("documents").unwrap(), "D1");
+        assert_eq!(id("Shared Documents").unwrap(), "D1");
+        assert_eq!(id("shared documents").unwrap(), "D1");
+        assert_eq!(id("Old Stuff").unwrap(), "D2");
+        let err = id("Shared").unwrap_err().to_string();
+        assert!(err.contains("Available: Documents, Archive"), "{err}");
 
-        // REST reports the server-relative root folder, already decoded.
-        let rest = Drive {
-            id: "L1".into(),
-            name: "Documents".into(),
-            drive_type: "documentLibrary".into(),
-            root_folder: Some("/sites/Marketing/Shared Documents".into()),
-            web_url: None,
-        };
-        assert_eq!(
-            pick_drive(&[rest], "Shared Documents", true).unwrap().id,
-            "L1"
-        );
-    }
+        // A name from a URL path whose address was already matched in full
+        // can only be a title.
+        assert_eq!(pick_drive(&drives, "archive", true).unwrap().id, "D2");
+        assert!(pick_drive(&drives, "Old Stuff", true).is_err());
 
-    /// When one library's URL segment is another's title, a URL means the
-    /// segment and a shorthand reference means the title.
-    #[test]
-    fn a_url_prefers_the_url_name_and_shorthand_the_title() {
-        let site = "https://contoso.sharepoint.com/sites/Marketing";
+        // A title wins over another library's address.
         let drives = [
             graph_drive("D1", "Documents", &format!("{site}/Reports")),
             graph_drive("D2", "Reports", &format!("{site}/Reports2")),
         ];
         assert_eq!(pick_drive(&drives, "Reports", false).unwrap().id, "D2");
-        assert_eq!(pick_drive(&drives, "Reports", true).unwrap().id, "D1");
+    }
+
+    fn rest_drive(id: &str, name: &str, root: &str) -> Drive {
+        Drive {
+            id: id.into(),
+            name: name.into(),
+            drive_type: "documentLibrary".into(),
+            root_folder: Some(root.into()),
+            web_url: None,
+        }
+    }
+
+    /// A library's address is the path of its root below the site, from
+    /// REST's decoded server-relative root folder or Graph's web URL.
+    #[test]
+    fn a_library_address_is_its_root_below_the_site() {
+        let site = "https://contoso.sharepoint.com/sites/Caf%C3%A9";
+        let rest = rest_drive("L1", "Documents", "/sites/Café/Shared Documents/");
+        assert_eq!(rest.path_on_site(site).as_deref(), Some("Shared Documents"));
+        let deep = graph_drive("D1", "Regional", &format!("{site}/Archive/Regional?web=1"));
+        assert_eq!(deep.path_on_site(site).as_deref(), Some("Archive/Regional"));
+        assert_eq!(
+            deep.path_on_site("http://contoso.sharepoint.com/SITES/CAFÉ/")
+                .as_deref(),
+            Some("Archive/Regional")
+        );
+        // Not below this site, or the site itself.
+        assert_eq!(
+            deep.path_on_site("https://contoso.sharepoint.com/sites/Other"),
+            None
+        );
+        assert_eq!(deep.path_on_site(&format!("{site}/Archive/Regional")), None);
+        let root = rest_drive("L2", "Documents", "/Shared Documents");
+        assert_eq!(
+            root.path_on_site("https://contoso.sharepoint.com")
+                .as_deref(),
+            Some("Shared Documents")
+        );
+        let unaddressed = Drive {
+            root_folder: None,
+            ..rest.clone()
+        };
+        assert_eq!(unaddressed.root_path(), None);
+        assert_eq!(unaddressed.path_on_site(site), None);
+    }
+
+    /// A URL path below a site names the library whose whole address its
+    /// leading segments are, the longest one first, in any case.
+    #[test]
+    fn a_url_path_names_the_library_with_the_longest_matching_address() {
+        let site = "https://contoso.sharepoint.com/sites/Marketing";
+        let drives = [
+            rest_drive("L1", "Archive", "/sites/Marketing/Archive"),
+            rest_drive("L2", "Regional", "/sites/Marketing/Archive/Regional"),
+            rest_drive("L3", "Documents", "/sites/Marketing/Shared Documents"),
+        ];
+        let at = |path: &[&str]| {
+            drive_at_url_path(&drives, site, path).map(|(d, taken)| (d.id.clone(), taken))
+        };
+        assert_eq!(
+            at(&["archive", "regional", "a.txt"]),
+            Some(("L2".into(), 2))
+        );
+        assert_eq!(at(&["Archive", "Other", "a.txt"]), Some(("L1".into(), 1)));
+        assert_eq!(at(&["Shared Documents"]), Some(("L3".into(), 1)));
+        // The last segment of an address alone is no match, nor a title.
+        assert_eq!(at(&["Regional", "Documents"]), None);
+        assert_eq!(at(&["Documents"]), None);
     }
 }

@@ -248,7 +248,9 @@ async fn rest_login(rt: &Runtime) -> Result<()> {
                 let client = RestClient::with_host(&endpoint, &host, &candidate)?;
                 match client.current_user().await {
                     Ok(_) => Ok(browser::Probe::Accepted),
-                    Err(CliError::Auth(reason)) => Ok(browser::Probe::Rejected(reason)),
+                    Err(CliError::Auth(reason) | CliError::Forbidden(reason)) => {
+                        Ok(browser::Probe::Rejected(reason))
+                    }
                     Err(e) => Err(e),
                 }
             }

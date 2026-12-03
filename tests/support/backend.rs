@@ -59,7 +59,8 @@ impl Backend {
                 (
                     "/sites/S1/drives",
                     json!({"value": [{
-                        "id": "D1", "name": "Documents", "driveType": "documentLibrary"
+                        "id": "D1", "name": "Documents", "driveType": "documentLibrary",
+                        "webUrl": "https://contoso.sharepoint.com/sites/Marketing/Documents"
                     }]}),
                 ),
             ],

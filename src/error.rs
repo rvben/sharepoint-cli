@@ -8,6 +8,10 @@ pub enum CliError {
     Input(String),
     /// Authentication or token failure (exit 3).
     Auth(String),
+    /// The service refused a resource to valid credentials, HTTP 403
+    /// (exit 3, kind `auth`, as `Auth`). Unlike `Auth` it concerns that
+    /// resource alone: a subsite below a forbidden site can be readable.
+    Forbidden(String),
     /// Read-only mode blocked a write (exit 2).
     ReadOnly(String),
     /// Resource exists with conflicting configuration (exit 7).
@@ -30,7 +34,7 @@ impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CliError::Input(m) => write!(f, "{m}"),
-            CliError::Auth(m) => write!(f, "{m}"),
+            CliError::Auth(m) | CliError::Forbidden(m) => write!(f, "{m}"),
             CliError::ReadOnly(m) => write!(f, "{m}"),
             CliError::Conflict(m) => write!(f, "{m}"),
             CliError::NotFound(m) => write!(f, "{m}"),
@@ -79,7 +83,7 @@ pub mod exit_codes {
 pub fn exit_code_for(err: &CliError) -> i32 {
     match err {
         CliError::Input(_) | CliError::ReadOnly(_) => exit_codes::INPUT,
-        CliError::Auth(_) => exit_codes::AUTH,
+        CliError::Auth(_) | CliError::Forbidden(_) => exit_codes::AUTH,
         CliError::NotFound(_) => exit_codes::NOT_FOUND,
         CliError::Api { .. } | CliError::Protocol(_) => exit_codes::API,
         CliError::RateLimit => exit_codes::RATE_LIMIT,
@@ -92,7 +96,7 @@ pub fn exit_code_for(err: &CliError) -> i32 {
 pub fn kind_for(err: &CliError) -> &'static str {
     match err {
         CliError::Input(_) => "invalid_input",
-        CliError::Auth(_) => "auth",
+        CliError::Auth(_) | CliError::Forbidden(_) => "auth",
         CliError::ReadOnly(_) => "read_only",
         CliError::Conflict(_) => "conflict",
         CliError::NotFound(_) => "not_found",
@@ -121,6 +125,7 @@ mod tests {
     #[test]
     fn auth_error_maps_to_exit_3() {
         assert_eq!(exit_code_for(&CliError::Auth("x".into())), 3);
+        assert_eq!(exit_code_for(&CliError::Forbidden("x".into())), 3);
     }
 
     #[test]
@@ -180,6 +185,7 @@ mod tests {
     fn kind_for_covers_all_variants() {
         assert_eq!(kind_for(&CliError::Input("x".into())), "invalid_input");
         assert_eq!(kind_for(&CliError::Auth("x".into())), "auth");
+        assert_eq!(kind_for(&CliError::Forbidden("x".into())), "auth");
         assert_eq!(kind_for(&CliError::ReadOnly("x".into())), "read_only");
         assert_eq!(kind_for(&CliError::Conflict("x".into())), "conflict");
         assert_eq!(kind_for(&CliError::NotFound("x".into())), "not_found");

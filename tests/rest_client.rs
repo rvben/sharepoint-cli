@@ -40,26 +40,29 @@ async fn refuses_foreign_host() {
     assert!(matches!(err, CliError::Input(_)), "{err:?}");
 }
 
+/// A 401 rejects the session; a 403 refuses one resource to a valid
+/// session. Both carry the service's message and the sign-in hint.
 #[tokio::test]
-async fn unauthorized_maps_to_auth_error_with_hint() {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
-            "odata.error": {"code": "-2147024891", "message": {"lang": "en-US", "value": "Access denied."}}
-        })))
-        .mount(&server)
-        .await;
-    let client = RestClient::new(&server.uri(), COOKIE).unwrap();
-    let err = client
-        .get_json::<serde_json::Value>(&format!("{}/_api/web", server.uri()))
-        .await
-        .unwrap_err();
-    match err {
-        CliError::Auth(m) => {
-            assert!(m.contains("Access denied."), "{m}");
-            assert!(m.contains("sharepoint auth login"), "{m}");
-        }
-        other => panic!("expected Auth, got {other:?}"),
+async fn unauthorized_and_forbidden_map_to_auth_errors_with_hint() {
+    for status in [401, 403] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                "odata.error": {"code": "-2147024891", "message": {"lang": "en-US", "value": "Access denied."}}
+            })))
+            .mount(&server)
+            .await;
+        let client = RestClient::new(&server.uri(), COOKIE).unwrap();
+        let err = client
+            .get_json::<serde_json::Value>(&format!("{}/_api/web", server.uri()))
+            .await
+            .unwrap_err();
+        let m = match (status, err) {
+            (401, CliError::Auth(m)) | (403, CliError::Forbidden(m)) => m,
+            (_, other) => panic!("{status}: got {other:?}"),
+        };
+        assert!(m.contains("Access denied."), "{m}");
+        assert!(m.contains("sharepoint auth login"), "{m}");
     }
 }
 

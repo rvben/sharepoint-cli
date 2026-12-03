@@ -15,13 +15,14 @@ use crate::graph::drives::{Drive, canonical_json};
 use crate::graph::sites::Site;
 use crate::graph::{children_scope, decode_cursor, encode_cursor, page_cursor, search_scope};
 use crate::output::terminal_width;
-use crate::reference::{ParsedRef, parse};
+use crate::reference::parse;
 
 /// Resolved reference: everything the sub-commands need to call the backend.
 struct Resolved {
     site: Site,
     drive: Drive,
-    parsed: ParsedRef,
+    /// Library-relative path of the item the reference names.
+    path: String,
 }
 
 /// Pagination options shared by list-style commands.
@@ -39,30 +40,26 @@ async fn resolve(rt: &Runtime, reference: &str) -> Result<(Backend, Resolved)> {
 
     let backend = Backend::from_runtime(rt)?;
 
-    let site = backend
-        .resolve_site(
-            &parsed.site,
+    let located = backend
+        .locate(
+            &parsed,
             &rt.cfg.site_aliases,
             rt.cfg.default_site.as_deref(),
         )
         .await?;
 
-    let library = parsed.library.as_deref().ok_or_else(|| {
+    let drive = located.drive.ok_or_else(|| {
         CliError::Input(format!(
             "reference '{reference}' has no library; use 'Site:Library/path'"
         ))
     })?;
 
-    let drive = backend
-        .find_drive(&site, library, parsed.library_in_url)
-        .await?;
-
     Ok((
         backend,
         Resolved {
-            site,
+            site: located.site,
             drive,
-            parsed,
+            path: located.path,
         },
     ))
 }
@@ -144,7 +141,7 @@ async fn ls(
 
     if recursive {
         let items = backend
-            .list_children_recursive(&r.site, &r.drive, &r.parsed.path)
+            .list_children_recursive(&r.site, &r.drive, &r.path)
             .await?;
 
         if rt.out.json {
@@ -190,7 +187,7 @@ async fn ls(
 
     // Paginated single-level listing.
     let effective_limit = limit.unwrap_or(DEFAULT_LIMIT);
-    let scope = children_scope(&r.drive.id, &r.parsed.path);
+    let scope = children_scope(&r.drive.id, &r.path);
     let (mut current_url, mut skip) = if let Some(token) = page {
         let endpoint = backend.cursor_endpoint().await;
         let cursor = decode_cursor(&endpoint, token, &scope)?;
@@ -205,7 +202,7 @@ async fn ls(
     let mut seen = std::collections::HashSet::new();
     let out_cursor = 'outer: loop {
         let pageres = backend
-            .list_children(&r.site, &r.drive, &r.parsed.path, current_url.as_deref())
+            .list_children(&r.site, &r.drive, &r.path, current_url.as_deref())
             .await?;
         crate::pagination::record_page(&mut seen, &pageres.fetched_url)?;
         folder_total = folder_total.or(pageres.folder_total);
@@ -283,7 +280,7 @@ async fn ls(
 
 async fn stat(rt: &Runtime, reference: &str) -> Result<()> {
     let (backend, r) = resolve(rt, reference).await?;
-    let item = backend.get_item(&r.site, &r.drive, &r.parsed.path).await?;
+    let item = backend.get_item(&r.site, &r.drive, &r.path).await?;
     let v = canonical_json(&item, &r.site, &r.drive, true);
     // stat is data-heavy: emit canonical JSON in both modes (human readers
     // benefit from the structured form when inspecting metadata).
@@ -305,7 +302,6 @@ async fn download(
         Some(o) => o,
         None => {
             derived = r
-                .parsed
                 .path
                 .rsplit('/')
                 .find(|s| !s.is_empty())
@@ -318,7 +314,7 @@ async fn download(
     if target == "-" {
         let mut stdout = tokio::io::stdout();
         let bytes = backend
-            .download_to_writer(&r.site, &r.drive, &r.parsed.path, &mut stdout)
+            .download_to_writer(&r.site, &r.drive, &r.path, &mut stdout)
             .await?;
         stdout.flush().await.ok();
         rt.out
@@ -327,16 +323,7 @@ async fn download(
     }
 
     let path = std::path::Path::new(target);
-    let n = save_download(
-        &backend,
-        &r.site,
-        &r.drive,
-        &r.parsed.path,
-        path,
-        overwrite,
-        None,
-    )
-    .await?;
+    let n = save_download(&backend, &r.site, &r.drive, &r.path, path, overwrite, None).await?;
     rt.out
         .print_message(&format!("Downloaded {n} byte(s) to {}", path.display()));
     if rt.out.json {
@@ -549,7 +536,7 @@ async fn find(
     let (backend, r) = resolve(rt, reference).await?;
     // Permissive default query when only --name is given (Graph requires a query).
     let q = query.unwrap_or("*");
-    let scope = search_scope(&r.drive.id, &r.parsed.path, q, name_glob);
+    let scope = search_scope(&r.drive.id, &r.path, q, name_glob);
 
     // Decode the incoming page token to a (url, skip) cursor.
     let (mut current_url, mut skip) = if let Some(token) = page {
@@ -565,7 +552,7 @@ async fn find(
     let mut seen = std::collections::HashSet::new();
     let out_cursor = 'outer: loop {
         let res = backend
-            .search(&r.drive, &r.parsed.path, q, current_url.as_deref())
+            .search(&r.drive, &r.path, q, current_url.as_deref())
             .await?;
         crate::pagination::record_page(&mut seen, &res.fetched_url)?;
 

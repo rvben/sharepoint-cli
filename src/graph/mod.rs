@@ -152,7 +152,7 @@ fn map_status(status: StatusCode, body: &str, detail: &str) -> CliError {
     let primary = extract_graph_error_message(body).unwrap_or_else(|| status.to_string());
     match status {
         StatusCode::UNAUTHORIZED => CliError::Auth(format!("Graph 401: {primary}{detail}")),
-        StatusCode::FORBIDDEN => CliError::Auth(format!("Graph 403: {primary}{detail}")),
+        StatusCode::FORBIDDEN => CliError::Forbidden(format!("Graph 403: {primary}{detail}")),
         StatusCode::NOT_FOUND => CliError::NotFound(format!("{primary}{detail}")),
         StatusCode::TOO_MANY_REQUESTS => CliError::RateLimit,
         s => CliError::Api {
@@ -328,6 +328,20 @@ mod tests {
         let body = r#"{"error":{"code":"itemNotFound","message":"missing"}}"#;
         let err = map_status(StatusCode::NOT_FOUND, body, "");
         assert!(matches!(err, CliError::NotFound(_)));
+    }
+
+    /// A 401 rejects the token; a 403 refuses one resource to a valid token.
+    #[test]
+    fn map_status_401_is_auth_and_403_is_forbidden() {
+        let body = r#"{"error":{"code":"accessDenied","message":"denied"}}"#;
+        assert!(matches!(
+            map_status(StatusCode::UNAUTHORIZED, body, ""),
+            CliError::Auth(m) if m == "Graph 401: accessDenied: denied"
+        ));
+        assert!(matches!(
+            map_status(StatusCode::FORBIDDEN, body, ""),
+            CliError::Forbidden(m) if m == "Graph 403: accessDenied: denied"
+        ));
     }
 
     #[test]

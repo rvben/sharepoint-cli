@@ -284,7 +284,7 @@ pub fn run(command_filter: Option<&str>) -> crate::error::Result<()> {
                         "description": "List items in a folder.",
                         "mutating": false,
                         "args": [
-                            {"name": "REF", "type": "string", "required": true, "description": "Reference in the form Site:Library/path or spo://Site/Library/path."},
+                            {"name": "REF", "type": "string", "required": true, "description": "Reference: a SharePoint URL (on any site, subsite or the tenant root), Site:Library/path, :Library/path (default site) or spo://Site/Library/path."},
                             {"name": "--recursive", "type": "boolean", "required": false, "default": false, "description": "List all items recursively. Cannot be combined with --limit/--all/--page."},
                             {"name": "--limit", "type": "integer", "required": false, "default": 200, "description": "Maximum number of items per response."},
                             {"name": "--all", "type": "boolean", "required": false, "default": false, "description": "Fetch all pages."},

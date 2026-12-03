@@ -107,7 +107,12 @@ sharepoint tui
 
 A `<library>` is its title, as `drives list` shows it, or the name in its URL:
 the `Documents` library usually lives at `Shared Documents`, so a link copied
-from the browser works too.
+from the browser works too. A link works from any site: one under `/sites/` or
+`/teams/`, a OneDrive under `/personal/`, the tenant's root site, or a subsite
+of any of them, such as
+`https://contoso.sharepoint.com/sites/Marketing/Regional/Shared%20Documents/plan.pptx`.
+The path's segments are matched against the libraries of the site reached so
+far, and a segment that names no library is looked up as a subsite.
 
 For a headless or staged setup, provide the tenant and public-client application
 ID explicitly and defer sign-in:

@@ -28,13 +28,13 @@ use ratatui::crossterm::terminal::{
 };
 use tokio::task::JoinHandle;
 
-use crate::backend::Backend;
+use crate::backend::{Backend, Located};
 use crate::cli::Runtime;
 use crate::config::BackendKind;
 use crate::error::{CliError, Result};
 use crate::graph::drives::{Drive, DriveItem, encode_path_segments, known_full_path};
 use crate::graph::sites::Site;
-use crate::reference::{SiteRef, parse, percent_decode};
+use crate::reference::{SiteRef, is_view_page, parse, percent_decode};
 
 /// Rows a page-up/page-down key moves the selection by.
 const PAGE_STEP: isize = 10;
@@ -214,6 +214,9 @@ const RETRY: &str = "Request failed · r to retry";
 const UNPLACED: &str = "The service did not say which folder this result is in";
 const NO_LIBRARY_ADDRESS: &str =
     "No CLI reference for this row: the service did not give the library's address";
+/// Why a row whose reference would lead elsewhere has none: a library's view
+/// page, `/Forms/<view>.aspx`, reads as the library root.
+const NO_REFERENCE: &str = "No CLI reference for this row: a reference would open another location";
 
 #[derive(Clone, Debug)]
 enum Row {
@@ -1037,13 +1040,11 @@ impl App {
                         Some(Row::Item { .. }) => self.library().map(|(_, drive)| drive),
                         _ => None,
                     };
-                    let unaddressed = drive.is_some_and(|drive| drive.url_name().is_none());
+                    let unaddressed = drive.is_some_and(|drive| drive.root_path().is_none());
                     self.notice = match self.selected_row() {
                         Some(Row::Item { path: None, .. }) => UNPLACED.into(),
                         Some(_) if unaddressed => NO_LIBRARY_ADDRESS.into(),
-                        Some(_) => "No CLI reference for this row: references reach libraries \
-                                    only on top-level sites"
-                            .into(),
+                        Some(_) => NO_REFERENCE.into(),
                         None => "Nothing selected".into(),
                     };
                     Action::None
@@ -1280,18 +1281,21 @@ impl Wanted {
 }
 
 /// A reference the other commands accept for this site, library or item, or
-/// `None` when the reference would not lead back here: a URL reference names
-/// a library only on a site directly under `/sites/`, `/teams/` or
-/// `/personal/`, so the tenant root site and nested subsites have none for
-/// their libraries and items.
+/// `None` when the reference would not lead back here.
+///
+/// The reference is the site's URL with the path of the library's root
+/// below the site and the path after it. Parsed, it names the site its path starts at, and the
+/// lookup walks the segments after that into subsites and then the library
+/// (`Backend::locate`), so it leads back here when its segments are this
+/// location's segments.
 fn cli_reference(site: &Site, drive: Option<&Drive>, path: &str) -> Option<String> {
     let site_url = site.web_url.trim_end_matches('/');
     let mut reference = site_url.to_string();
-    // The library goes in as its URL segment, which a URL reference matches
+    // The library goes in as its address, which a URL reference matches
     // first. Its title is no substitute: in a URL it can name the library
-    // whose URL segment it is.
+    // at that address.
     let library = match drive {
-        Some(drive) => Some(drive.url_name()?),
+        Some(drive) => Some(drive.path_on_site(&site.web_url)?),
         None => None,
     };
     if let Some(library) = &library {
@@ -1299,14 +1303,37 @@ fn cli_reference(site: &Site, drive: Option<&Drive>, path: &str) -> Option<Strin
         reference.push_str(&encode_path_segments(library));
         reference.push_str(&encode_path_segments(path));
     }
-    // Only hand out a reference that parses back to this exact location.
+    // Only hand out a reference that parses back to this exact location;
+    // the lookup reads a library's view page as the library root.
+    if library.is_some() && is_view_page(path) {
+        return None;
+    }
     let parsed = parse(&reference, false).ok()?;
-    // The parsed site path is decoded and SharePoint matches it in any case.
-    let site_key = |url: &str| percent_decode(url).to_lowercase();
-    let same_site =
-        matches!(&parsed.site, SiteRef::Url(url) if site_key(url) == site_key(site_url));
-    let same_library = parsed.library == library;
-    (same_site && same_library && parsed.path == path).then_some(reference)
+    let SiteRef::Url(parsed_site) = &parsed.site else {
+        return None;
+    };
+    let segments = |path: &str| -> Vec<String> {
+        path.split('/')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    // Site URLs compare decoded and in any case, as SharePoint matches them.
+    let site_key = |url: &str| segments(&percent_decode(url).to_lowercase());
+    let (parsed_site, site_url) = (site_key(parsed_site), site_key(site_url));
+    // The walk steps from the parsed site into subsites; past this site, the
+    // library and path have to come out as they went in.
+    let walked = parsed.library.iter().cloned().chain(segments(&parsed.path));
+    let walked: Vec<String> = parsed_site.iter().cloned().chain(walked).collect();
+    let (walked_site, walked_rest) = walked.split_at_checked(site_url.len())?;
+    let walked_site: Vec<String> = walked_site.iter().map(|s| s.to_lowercase()).collect();
+    let expected_rest: Vec<String> = library
+        .iter()
+        .flat_map(|library| segments(library))
+        .chain(segments(path))
+        .collect();
+    (site_url.starts_with(&parsed_site) && walked_site == site_url && walked_rest == expected_rest)
+        .then_some(reference)
 }
 
 /// Destination for a download: `~/` expands to the home directory and a
@@ -1434,20 +1461,17 @@ async fn start_location(
         );
     };
     let parsed = parse(reference, rt.cfg.default_site.is_some())?;
-    let site = backend
-        .resolve_site(
-            &parsed.site,
+    let Located { site, drive, path } = backend
+        .locate(
+            &parsed,
             &rt.cfg.site_aliases,
             rt.cfg.default_site.as_deref(),
         )
         .await?;
-    let Some(library) = parsed.library.as_deref() else {
+    let Some(drive) = drive else {
         return Ok((Location::Libraries { site }, None, None));
     };
-    let drive = backend
-        .find_drive(&site, library, parsed.library_in_url)
-        .await?;
-    if parsed.path.is_empty() {
+    if path.is_empty() {
         return Ok((
             Location::Folder {
                 site,
@@ -1458,19 +1482,11 @@ async fn start_location(
             None,
         ));
     }
-    let item = backend.get_item(&site, &drive, &parsed.path).await?;
+    let item = backend.get_item(&site, &drive, &path).await?;
     Ok(if item.folder.is_some() {
-        (
-            Location::Folder {
-                site,
-                drive,
-                path: parsed.path,
-            },
-            None,
-            None,
-        )
+        (Location::Folder { site, drive, path }, None, None)
     } else {
-        let folder = parent_path(&parsed.path).to_string();
+        let folder = parent_path(&path).to_string();
         (
             Location::Folder {
                 site,

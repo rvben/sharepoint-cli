@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer};
 use super::{RestClient, odata_path_literal};
 use crate::error::{CliError, Result};
 use crate::graph::drives::{
-    Drive, DriveItem, File, Folder, ListChildrenResult, ParentReference, Root, pick_drive,
+    Drive, DriveItem, File, Folder, ListChildrenResult, ParentReference, Root,
 };
 use crate::graph::sites::Site;
 
@@ -109,15 +109,6 @@ pub(crate) async fn list_drives(client: &RestClient, site: &Site) -> Result<Vec<
             web_url: None,
         })
         .collect())
-}
-
-pub(crate) async fn find_drive_by_name(
-    client: &RestClient,
-    site: &Site,
-    name: &str,
-    in_url: bool,
-) -> Result<Drive> {
-    pick_drive(&list_drives(client, site).await?, name, in_url)
 }
 
 /// Server-relative URL for `path` inside `drive`.

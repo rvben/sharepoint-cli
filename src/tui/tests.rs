@@ -1803,6 +1803,26 @@ fn a_reference_uses_the_librarys_url_name() {
     );
 }
 
+/// A library rooted deeper than one segment below its site goes into the
+/// reference with its whole address, and one not below the site has none.
+#[test]
+fn a_reference_carries_the_librarys_whole_address() {
+    let site = marketing();
+    let regional = Drive {
+        root_folder: Some("/sites/Marketing/Archive/Regional".into()),
+        ..drive("drive-r", "Regional")
+    };
+    assert_eq!(
+        cli_reference(&site, Some(&regional), "/a.txt").as_deref(),
+        Some("https://contoso.sharepoint.com/sites/Marketing/Archive/Regional/a.txt")
+    );
+    let elsewhere = Drive {
+        root_folder: Some("/sites/Other/Documents".into()),
+        ..drive("drive-o", "Documents")
+    };
+    assert_eq!(cli_reference(&site, Some(&elsewhere), "/a.txt"), None);
+}
+
 /// SharePoint percent-encodes a site URL with non-ASCII characters, while a
 /// parsed reference carries the decoded path; both name the same site.
 #[test]
@@ -1812,7 +1832,10 @@ fn a_percent_encoded_site_url_has_a_reference() {
         "Café",
         "https://contoso.sharepoint.com/sites/Caf%C3%A9",
     );
-    let docs = drive("d", "Documents");
+    let docs = Drive {
+        root_folder: Some("/sites/Café/Documents".into()),
+        ..drive("d", "Documents")
+    };
     assert_eq!(
         cli_reference(&cafe, None, "").as_deref(),
         Some("https://contoso.sharepoint.com/sites/Caf%C3%A9")
@@ -1866,28 +1889,68 @@ fn a_library_without_an_address_has_no_reference() {
     assert_eq!(app.notice, NO_LIBRARY_ADDRESS);
 }
 
+/// The tenant root site and its subsites have references for their
+/// libraries and items too: the lookup walks a URL's segments into subsites.
 #[test]
-fn the_root_site_has_a_reference_but_nothing_in_it_does() {
+fn root_sites_and_subsites_have_references_for_their_contents() {
     let root = site("root", "Contoso", "https://contoso.sharepoint.com/");
-    assert_eq!(
-        cli_reference(&root, None, "").as_deref(),
-        Some("https://contoso.sharepoint.com")
+    let regional = site(
+        "regional",
+        "Regional",
+        "https://contoso.sharepoint.com/sites/Marketing/Regional%20Office",
     );
-    let documents = drive("d", "Documents");
-    assert!(cli_reference(&root, Some(&documents), "").is_none());
-    assert!(cli_reference(&root, Some(&documents), "/a.txt").is_none());
-
-    let mut app = app_at(Location::home());
-    let first = app.first_request();
-    answer(
-        &mut app,
-        Action::Fetch(first),
-        vec![Row::Site(root.clone())],
+    let nested = site(
+        "nested",
+        "Nested",
+        "https://contoso.sharepoint.com/Archive/2024",
     );
-    assert!(matches!(
-        press(&mut app, KeyCode::Char('y')),
-        Action::Copy(reference) if reference == "https://contoso.sharepoint.com"
-    ));
+    // Each site's Documents library lives at `Shared Documents` below it.
+    let documents_of = |site: &Site| {
+        let url = percent_decode(site.web_url.trim_end_matches('/'));
+        let path = url.split_once(".com").unwrap().1;
+        Drive {
+            root_folder: Some(format!("{path}/Shared Documents")),
+            ..drive("d", "Documents")
+        }
+    };
+    let documents = documents_of(&root);
+    for (site, expected) in [
+        (&root, "https://contoso.sharepoint.com"),
+        (
+            &regional,
+            "https://contoso.sharepoint.com/sites/Marketing/Regional%20Office",
+        ),
+        (&nested, "https://contoso.sharepoint.com/Archive/2024"),
+    ] {
+        assert_eq!(cli_reference(site, None, "").as_deref(), Some(expected));
+        for path in ["", "/Plans/Q4 plan.txt"] {
+            let reference = cli_reference(site, Some(&documents_of(site)), path).expect(path);
+            assert_eq!(
+                reference,
+                format!("{expected}/Shared%20Documents{}", path.replace(' ', "%20"))
+            );
+            // Parsed, it starts at the site its path starts at; the lookup
+            // walks the rest, whose segments are the site's, the library's
+            // and the path's.
+            let parsed = parse(&reference, false).unwrap();
+            let SiteRef::Url(start) = &parsed.site else {
+                panic!("{reference}");
+            };
+            let walked = format!(
+                "{start}/{}{}",
+                parsed.library.as_deref().unwrap(),
+                parsed.path
+            );
+            assert_eq!(
+                walked,
+                format!(
+                    "{}/Shared Documents{path}",
+                    percent_decode(site.web_url.trim_end_matches('/'))
+                ),
+                "{reference}"
+            );
+        }
+    }
 
     let mut app = app_at(Location::Libraries { site: root });
     let first = app.first_request();
@@ -1896,8 +1959,40 @@ fn the_root_site_has_a_reference_but_nothing_in_it_does() {
         Action::Fetch(first),
         vec![Row::Library(documents)],
     );
+    assert!(matches!(
+        press(&mut app, KeyCode::Char('y')),
+        Action::Copy(reference)
+            if reference == "https://contoso.sharepoint.com/Shared%20Documents"
+    ));
+}
+
+/// A reference only counts when its parsed segments are the location's: a
+/// site whose path starts below another site's walks from there, and one the
+/// parser would place elsewhere has none.
+#[test]
+fn a_reference_that_parses_elsewhere_is_not_handed_out() {
+    let docs = Drive {
+        root_folder: Some("/sites/Marketing/Shared Documents".into()),
+        ..drive("d", "Documents")
+    };
+    // A library's view page opens the library root, not the item.
+    assert!(cli_reference(&marketing(), Some(&docs), "/Forms/AllItems.aspx").is_none());
+    assert!(cli_reference(&marketing(), Some(&docs), "/Forms/Sub/AllItems.aspx").is_some());
+    assert!(cli_reference(&marketing(), Some(&docs), "/Plans/Forms/AllItems.aspx").is_some());
+
+    let mut app = app_at(Location::Folder {
+        site: marketing(),
+        drive: docs,
+        path: "/Forms".into(),
+    });
+    let first = app.first_request();
+    answer(
+        &mut app,
+        Action::Fetch(first),
+        folder_rows("/Forms", &[("v", "AllItems.aspx", false)]),
+    );
     assert!(matches!(press(&mut app, KeyCode::Char('y')), Action::None));
-    assert!(app.notice.contains("top-level sites"), "{}", app.notice);
+    assert_eq!(app.notice, NO_REFERENCE);
 }
 
 /// A search result without a parent path has no known location: nothing
