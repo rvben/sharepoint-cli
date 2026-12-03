@@ -321,22 +321,95 @@ fn cpu_time(pid: u32) -> Duration {
     Duration::from_secs_f64(ticks as f64 / per_second as f64)
 }
 
-/// CPU time a process has used so far, from `ps`, which prints it to the
-/// hundredth of a second here.
-#[cfg(not(target_os = "linux"))]
+/// CPU time a process has used so far, from the kernel: `ps` may not be on
+/// `PATH`, and a `ps` without Apple's entitlement (a Nix build's) cannot read
+/// it.
+#[cfg(target_os = "macos")]
 fn cpu_time(pid: u32) -> Duration {
-    let out = Command::new("ps")
-        .args(["-o", "time=", "-p", &pid.to_string()])
-        .output()
-        .unwrap();
-    let text = String::from_utf8(out.stdout).unwrap();
-    let (minutes, seconds) = text.trim().split_once(':').expect("ps prints m:ss.cc");
-    Duration::from_secs_f64(
-        minutes.parse::<f64>().unwrap() * 60.0 + seconds.parse::<f64>().unwrap(),
+    let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v0>::zeroed();
+    let status = unsafe {
+        libc::proc_pid_rusage(
+            pid.try_into().unwrap(),
+            libc::RUSAGE_INFO_V0,
+            usage.as_mut_ptr().cast(),
+        )
+    };
+    assert_eq!(
+        status,
+        0,
+        "proc_pid_rusage: {}",
+        std::io::Error::last_os_error()
+    );
+    let usage = unsafe { usage.assume_init() };
+    // The times count ticks of the kernel's time base. The kernel's own
+    // frequency converts them: the Mach timebase a process sees under
+    // Rosetta is not the one the ticks were counted in.
+    let mut per_second: u64 = 0;
+    let mut size = size_of::<u64>();
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"hw.tbfrequency".as_ptr(),
+            (&raw mut per_second).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    assert!(
+        status == 0 && per_second > 0,
+        "hw.tbfrequency: {}",
+        std::io::Error::last_os_error()
+    );
+    let ticks = u128::from(usage.ri_user_time + usage.ri_system_time);
+    let nanos = ticks * 1_000_000_000 / u128::from(per_second);
+    Duration::from_nanos(nanos.try_into().unwrap())
+}
+
+/// This process's CPU time by its own clock, which `cpu_time` must agree
+/// with.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn own_cpu_clock() -> Duration {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let status = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut now) };
+    assert_eq!(
+        status,
+        0,
+        "clock_gettime: {}",
+        std::io::Error::last_os_error()
+    );
+    Duration::new(
+        now.tv_sec.try_into().unwrap(),
+        now.tv_nsec.try_into().unwrap(),
     )
 }
 
+/// The CPU time the idle check reads is the time a process really used, so
+/// a low reading there means the browser slept: spinning for a second of
+/// this process's own CPU clock reads as that second, within a tolerance
+/// for clock ticks and the moments between the two readings.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn cpu_time_reads_the_time_a_process_used() {
+    let pid = std::process::id();
+    let measured_before = cpu_time(pid);
+    let own_before = own_cpu_clock();
+    let mut own_used = Duration::ZERO;
+    while own_used < Duration::from_secs(1) {
+        own_used = own_cpu_clock() - own_before;
+    }
+    let measured = cpu_time(pid) - measured_before;
+    let tolerance = Duration::from_millis(100);
+    assert!(
+        measured + tolerance >= own_used && measured <= own_used + tolerance,
+        "used {own_used:?} by its own clock, measured {measured:?}"
+    );
+}
+
 /// Waiting for a key sleeps: the browser does not spin while nothing happens.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn an_idle_browser_sleeps() {
     let browser = Browser::start(false);
