@@ -160,7 +160,7 @@ async fn failures_have_stable_exit_codes_and_json_stderr_without_stdout_data() {
     for backend in BACKENDS {
         for (status, exit, kind) in [
             (401, 3, "auth"),
-            (403, 3, "auth"),
+            (403, 3, "permission_denied"),
             (404, 4, "not_found"),
             (429, 6, "rate_limit"),
             (503, 5, "api_error"),

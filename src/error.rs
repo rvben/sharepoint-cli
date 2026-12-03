@@ -8,9 +8,8 @@ pub enum CliError {
     Input(String),
     /// Authentication or token failure (exit 3).
     Auth(String),
-    /// The service refused a resource to valid credentials, HTTP 403
-    /// (exit 3, kind `auth`, as `Auth`). Unlike `Auth` it concerns that
-    /// resource alone: a subsite below a forbidden site can be readable.
+    /// The service refused access to a resource, HTTP 403 (exit 3, kind
+    /// `permission_denied`). A subsite below a forbidden site can be readable.
     Forbidden(String),
     /// Read-only mode blocked a write (exit 2).
     ReadOnly(String),
@@ -96,7 +95,8 @@ pub fn exit_code_for(err: &CliError) -> i32 {
 pub fn kind_for(err: &CliError) -> &'static str {
     match err {
         CliError::Input(_) => "invalid_input",
-        CliError::Auth(_) | CliError::Forbidden(_) => "auth",
+        CliError::Auth(_) => "auth",
+        CliError::Forbidden(_) => "permission_denied",
         CliError::ReadOnly(_) => "read_only",
         CliError::Conflict(_) => "conflict",
         CliError::NotFound(_) => "not_found",
@@ -185,7 +185,10 @@ mod tests {
     fn kind_for_covers_all_variants() {
         assert_eq!(kind_for(&CliError::Input("x".into())), "invalid_input");
         assert_eq!(kind_for(&CliError::Auth("x".into())), "auth");
-        assert_eq!(kind_for(&CliError::Forbidden("x".into())), "auth");
+        assert_eq!(
+            kind_for(&CliError::Forbidden("x".into())),
+            "permission_denied"
+        );
         assert_eq!(kind_for(&CliError::ReadOnly("x".into())), "read_only");
         assert_eq!(kind_for(&CliError::Conflict("x".into())), "conflict");
         assert_eq!(kind_for(&CliError::NotFound("x".into())), "not_found");

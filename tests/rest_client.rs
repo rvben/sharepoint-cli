@@ -40,10 +40,8 @@ async fn refuses_foreign_host() {
     assert!(matches!(err, CliError::Input(_)), "{err:?}");
 }
 
-/// A 401 rejects the session; a 403 refuses one resource to a valid
-/// session. Both carry the service's message and the sign-in hint.
 #[tokio::test]
-async fn unauthorized_and_forbidden_map_to_auth_errors_with_hint() {
+async fn only_unauthorized_responses_suggest_signing_in() {
     for status in [401, 403] {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -62,7 +60,7 @@ async fn unauthorized_and_forbidden_map_to_auth_errors_with_hint() {
             (_, other) => panic!("{status}: got {other:?}"),
         };
         assert!(m.contains("Access denied."), "{m}");
-        assert!(m.contains("sharepoint auth login"), "{m}");
+        assert_eq!(m.contains("sharepoint auth login"), status == 401, "{m}");
     }
 }
 

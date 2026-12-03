@@ -195,9 +195,25 @@ async fn sharing_download_refuses_cross_origin_redirect_without_exposing_its_url
 async fn access_denied_has_no_payload_or_partial_file_and_redacts_a_reflected_link() {
     use predicates::prelude::*;
     let server = MockServer::start().await;
-    for route in [item_path(LINK), TRANSCRIPT_PATH.into()] {
+    Mock::given(method("GET"))
+        .and(path("/_api/web/currentuser"))
+        .and(header("cookie", COOKIE))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Title": "Fixture User",
+            "Email": "fixture@contoso.com",
+            "LoginName": "fixture"
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    for route in [
+        item_path(LINK),
+        format!("{}/content", item_path(LINK)),
+        TRANSCRIPT_PATH.into(),
+    ] {
         Mock::given(method("GET"))
             .and(path(route))
+            .and(header("cookie", COOKIE))
             .respond_with(ResponseTemplate::new(403).set_body_json(json!({
                 "error": { "message": format!("{LINK} {}", item_path(LINK)) }
             })))
@@ -206,33 +222,76 @@ async fn access_denied_has_no_payload_or_partial_file_and_redacts_a_reflected_li
             .await;
     }
     let dir = tempfile::tempdir().unwrap();
-    command(&server, dir.path())
-        .args(["files", "stat", LINK])
-        .assert()
-        .code(3)
-        .stdout("")
-        .stderr(
-            predicate::str::contains("403")
-                .and(predicate::str::contains("opaque-secret").not())
-                .and(predicate::str::contains(item_path(LINK)).not()),
-        );
+    let assert_verified = || {
+        let out = command(&server, dir.path())
+            .args(["auth", "status"])
+            .assert()
+            .success();
+        let value: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        assert_eq!(value["verified"], true);
+    };
+    assert_verified();
     let output = dir.path().join("new/meeting.vtt");
     let reference = format!("https://{HOST}{TRANSCRIPT_PATH}");
-    command(&server, dir.path())
-        .args([
+    for args in [
+        vec!["files", "stat", LINK],
+        vec!["files", "download", LINK, "--path", "-"],
+        vec![
             "files",
             "download",
             &reference,
             "--path",
             output.to_str().unwrap(),
+        ],
+    ] {
+        command(&server, dir.path())
+            .args(args)
+            .assert()
+            .code(3)
+            .stdout("")
+            .stderr(
+                predicate::str::contains(r#""kind":"permission_denied""#)
+                    .and(predicate::str::contains("403"))
+                    .and(predicate::str::contains("Check this account's access"))
+                    .and(predicate::str::contains("auth login").not())
+                    .and(predicate::str::contains("opaque-secret").not())
+                    .and(predicate::str::contains(item_path(LINK)).not()),
+            );
+    }
+    assert!(!output.parent().unwrap().exists());
+    assert_verified();
+    assert_eq!(server.received_requests().await.unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn expired_transcript_session_still_suggests_signing_in() {
+    use predicates::prelude::*;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(TRANSCRIPT_PATH))
+        .and(header("cookie", COOKIE))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    command(&server, dir.path())
+        .args([
+            "files",
+            "download",
+            &format!("https://{HOST}{TRANSCRIPT_PATH}"),
+            "--path",
+            "-",
         ])
         .assert()
         .code(3)
         .stdout("")
         .stderr(
-            predicate::str::contains("403").and(predicate::str::contains("opaque-secret").not()),
+            predicate::str::contains(r#""kind":"auth""#)
+                .and(predicate::str::contains("401"))
+                .and(predicate::str::contains("sharepoint auth login")),
         );
-    assert!(!output.parent().unwrap().exists());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
 #[tokio::test]

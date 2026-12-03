@@ -177,6 +177,12 @@ fn schema_errors_all_have_exit_codes() {
 
     let errors = doc["errors"].as_array().expect("errors must be an array");
     assert!(!errors.is_empty(), "errors array must not be empty");
+    let denied = errors
+        .iter()
+        .find(|entry| entry["kind"] == "permission_denied")
+        .expect("schema must describe HTTP 403");
+    assert_eq!(denied["exit_code"], 3);
+    assert_eq!(denied["retryable"], false);
 
     for entry in errors {
         let kind = entry["kind"].as_str().expect("each error must have a kind");

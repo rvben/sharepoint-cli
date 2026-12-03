@@ -365,6 +365,12 @@ pub fn run(command_filter: Option<&str>) -> crate::error::Result<()> {
                 "description": "Authentication or token failure. Run `sharepoint auth login` to refresh."
             },
             {
+                "kind": "permission_denied",
+                "exit_code": 3,
+                "retryable": false,
+                "description": "The service denied access (HTTP 403). Check the account's permissions and applicable policies."
+            },
+            {
                 "kind": "read_only",
                 "exit_code": 2,
                 "retryable": false,

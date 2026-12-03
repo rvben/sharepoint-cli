@@ -22,7 +22,7 @@ pub async fn run(cli: &Path) -> Result<Vec<String>> {
     let mut checks = tokio::task::spawn_blocking(move || happy_path(&binary, &endpoint)).await??;
     for (scenario, exit, kind, requests) in [
         (Scenario::Expired, 3, "auth", 1),
-        (Scenario::Forbidden, 3, "auth", 1),
+        (Scenario::Forbidden, 3, "permission_denied", 1),
         (Scenario::Redirect, 3, "auth", 1),
         (Scenario::Throttled, 6, "rate_limit", 4),
         (Scenario::Unavailable, 5, "api_error", 4),
@@ -51,12 +51,12 @@ pub async fn run(cli: &Path) -> Result<Vec<String>> {
                     value["error"]["exit_code"] == exit,
                     "unexpected structured exit code",
                 )?;
-                if exit == 3 {
+                if matches!(kind, "auth" | "permission_denied") {
                     ensure(
-                        value["error"]["message"]
-                            .as_str()
-                            .is_some_and(|m| m.contains("sharepoint auth login")),
-                        "missing session recovery hint",
+                        value["error"]["message"].as_str().is_some_and(|m| {
+                            m.contains("sharepoint auth login") == (kind == "auth")
+                        }),
+                        "unexpected session recovery guidance",
                     )?;
                 }
             }

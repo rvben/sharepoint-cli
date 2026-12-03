@@ -202,6 +202,9 @@ should use the regular commands.
   `--quiet` keeps errors visible. Exit codes are 0 (success), 1 (transport/local
   failure), 2 (invalid input/read-only), 3 (authentication/access denied),
   4 (not found), 5 (API failure), 6 (rate limit), and 7 (conflict).
+  For exit code 3, use the JSON kind to distinguish `auth` (sign-in or token
+  failure) from `permission_denied` (HTTP 403). For a 403, check the account's
+  access and applicable policies.
 
 List responses contain `items`, `total`, and an opaque `next` cursor. Pass a
 non-null cursor back with `--page` to the command, reference, query and name
