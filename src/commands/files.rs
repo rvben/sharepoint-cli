@@ -469,27 +469,95 @@ impl Drop for CreatedDirs {
     }
 }
 
-/// What tells one directory from another put at the same path later.
+/// What tells one directory from another put at the same path later: the
+/// device and inode, or on Windows the volume serial number and file ID.
 #[cfg(unix)]
 type DirIdentity = (u64, u64);
-#[cfg(not(unix))]
-type DirIdentity = std::time::SystemTime;
+#[cfg(windows)]
+type DirIdentity = (u64, [u8; 16]);
 
 /// The identity of the directory at `path` itself, not of a link's target;
 /// `None` when no directory is there or its identity cannot be read.
+#[cfg(unix)]
 fn dir_identity(path: &std::path::Path) -> Option<DirIdentity> {
+    use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(path)
         .ok()
         .filter(|m| m.is_dir())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some((meta.dev(), meta.ino()))
+    Some((meta.dev(), meta.ino()))
+}
+
+/// The identity of the directory at `path` itself, not of a link's target;
+/// `None` when no directory is there or its identity cannot be read.
+#[cfg(windows)]
+fn dir_identity(path: &std::path::Path) -> Option<DirIdentity> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo,
+        GetFileInformationByHandle, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
+    };
+    // A directory opens only with backup semantics, and a link as itself
+    // only with reparse-point semantics. Reading attributes needs no other
+    // access, and sharing everything leaves the entry free to be moved or
+    // removed meanwhile.
+    let entry = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(entry.as_raw_handle(), &mut info) } == 0 {
+        return None;
     }
-    #[cfg(not(unix))]
+    let attributes = info.dwFileAttributes;
+    if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 || attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
     {
-        meta.created().ok()
+        return None;
     }
+    // The file ID names the directory itself only where the file system
+    // keeps file IDs; on FAT it names a slot in the parent directory, which a
+    // replacement can take over.
+    let mut file_system = [0u16; 64];
+    let read = unsafe {
+        GetVolumeInformationByHandleW(
+            entry.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            file_system.as_mut_ptr(),
+            file_system.len() as u32,
+        )
+    };
+    if read == 0 {
+        return None;
+    }
+    let name_end = file_system.iter().position(|&c| c == 0)?;
+    if !matches!(
+        String::from_utf16(&file_system[..name_end]).ok()?.as_str(),
+        "NTFS" | "ReFS"
+    ) {
+        return None;
+    }
+    // The full 128-bit ID: on ReFS the 64-bit file index need not be unique.
+    let mut id: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            entry.as_raw_handle(),
+            FileIdInfo,
+            (&raw mut id).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if read == 0 {
+        return None;
+    }
+    Some((id.VolumeSerialNumber, id.FileId.Identifier))
 }
 
 /// Forwards writes to `inner` and adds each accepted byte count to `count`.
@@ -706,6 +774,29 @@ mod tests {
         created.create_all(&dir.join("deeper")).unwrap();
         std::fs::rename(&dir, root.path().join("moved")).unwrap();
         std::fs::create_dir_all(dir.join("deeper")).unwrap();
+        // Nothing makes the replacements' creation times differ from the
+        // moved directories', so on Windows they are given the same ones.
+        #[cfg(windows)]
+        for replacement in [dir.clone(), dir.join("deeper")] {
+            use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+            };
+            let original = root
+                .path()
+                .join("moved")
+                .join(replacement.strip_prefix(&dir).unwrap());
+            let original_created = std::fs::metadata(original).unwrap().created().unwrap();
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&replacement)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_created(original_created))
+                .unwrap();
+            let replaced = std::fs::metadata(&replacement).unwrap().created().unwrap();
+            assert_eq!(replaced, original_created);
+        }
         drop(created);
         assert!(dir.join("deeper").is_dir());
         assert!(root.path().join("moved/deeper").is_dir());

@@ -2147,6 +2147,7 @@ dependencies = [
  "tracing",
  "unicode-width",
  "url",
+ "windows-sys 0.61.2",
  "wiremock",
 ]
 
