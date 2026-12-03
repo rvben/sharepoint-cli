@@ -340,13 +340,27 @@ pub(crate) fn canonical_json(
     drive: &Drive,
     include_download_url: bool,
 ) -> serde_json::Value {
+    item_json(
+        item,
+        known_full_path(item, &drive.id),
+        serde_json::json!({ "id": site.id, "name": site.display_name, "url": site.web_url }),
+        serde_json::json!({ "id": drive.id, "name": drive.name }),
+        include_download_url,
+    )
+}
+
+pub(crate) fn item_json(
+    item: &DriveItem,
+    path: Option<String>,
+    site: serde_json::Value,
+    drive: serde_json::Value,
+    include_download_url: bool,
+) -> serde_json::Value {
     let kind = if item.folder.is_some() {
         "folder"
     } else {
         "file"
     };
-    let path = known_full_path(item, &drive.id);
-
     let mut hash = serde_json::Map::new();
     if let Some(file) = &item.file {
         if let Some(qx) = &file.hashes.quick_xor {
@@ -366,21 +380,8 @@ pub(crate) fn canonical_json(
         "path".into(),
         path.map_or(serde_json::Value::Null, serde_json::Value::String),
     );
-    map.insert(
-        "site".into(),
-        serde_json::json!({
-            "id": site.id,
-            "name": site.display_name,
-            "url": site.web_url,
-        }),
-    );
-    map.insert(
-        "drive".into(),
-        serde_json::json!({
-            "id": drive.id,
-            "name": drive.name,
-        }),
-    );
+    map.insert("site".into(), site);
+    map.insert("drive".into(), drive);
     map.insert("kind".into(), serde_json::Value::String(kind.into()));
     map.insert("size".into(), serde_json::json!(item.size));
     map.insert("etag".into(), serde_json::json!(item.etag));

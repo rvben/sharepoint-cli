@@ -125,6 +125,31 @@ async fn download_to_stdout_streams_value() {
 }
 
 #[tokio::test]
+async fn download_treats_api_named_library_folders_as_regular_paths() {
+    let server = MockServer::start().await;
+    mount_web(&server).await;
+    mount_lists(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/sites/Marketing/_api/web/GetFileByServerRelativePath(decodedurl='/sites/Marketing/Shared%20Documents/_api/v2.1/notes.txt')/$value"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("ordinary text"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    sharepoint(&server, dir.path())
+        .args([
+            "files",
+            "download",
+            "https://contoso.sharepoint.com/sites/Marketing/Shared%20Documents/_api/v2.1/notes.txt",
+            "--path",
+            "-",
+        ])
+        .assert()
+        .success()
+        .stdout("ordinary text");
+}
+
+#[tokio::test]
 async fn stat_falls_back_to_folder_when_file_is_missing() {
     let server = MockServer::start().await;
     mount_web(&server).await;

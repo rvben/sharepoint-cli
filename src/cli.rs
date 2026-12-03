@@ -242,11 +242,13 @@ pub enum FilesCmd {
     },
     /// Show metadata for a single item.
     Stat {
+        /// Item reference or SharePoint sharing link (REST profile).
         #[arg(value_name = "REF")]
         reference: String,
     },
-    /// Download a file. PATH or `-` for stdout.
+    /// Download a file or Teams transcript.
     Download {
+        /// File reference, sharing link, or Teams transcript content URL (links require REST).
         #[arg(value_name = "REF")]
         reference: String,
         /// Destination path (or `-` for stdout). Use `--output`/`-o` as aliases (rewritten in argv before clap).

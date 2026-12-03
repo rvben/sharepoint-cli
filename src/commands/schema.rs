@@ -302,7 +302,7 @@ pub fn run(command_filter: Option<&str>) -> crate::error::Result<()> {
                         "description": "Show metadata for a single file or folder.",
                         "mutating": false,
                         "args": [
-                            {"name": "REF", "type": "string", "required": true, "description": "Reference to the item."}
+                            {"name": "REF", "type": "string", "required": true, "description": "Item reference or SharePoint sharing link (REST profile)."}
                         ],
                         "output_fields": [
                             {"name": "id", "type": "string"},
@@ -317,10 +317,10 @@ pub fn run(command_filter: Option<&str>) -> crate::error::Result<()> {
                     },
                     {
                         "name": "download",
-                        "description": "Download a file to a local path or stdout.",
+                        "description": "Download a file or Teams transcript to a local path or stdout.",
                         "mutating": false,
                         "args": [
-                            {"name": "REF", "type": "string", "required": true, "description": "Reference to the file."},
+                            {"name": "REF", "type": "string", "required": true, "description": "File reference, SharePoint sharing link, or Teams transcript content URL. Sharing and transcript URLs require a REST profile for the link's host."},
                             {"name": "--path", "type": "path", "required": false, "description": "Destination path. Use `-` to write to stdout."},
                             {"name": "--overwrite", "type": "boolean", "required": false, "default": false, "description": "Overwrite the file if it already exists."}
                         ],

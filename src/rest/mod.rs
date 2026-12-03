@@ -5,12 +5,13 @@
 
 pub mod download;
 pub mod drives;
+pub(crate) mod media;
 pub mod search;
 pub mod sites;
 
 use std::time::Duration;
 
-use reqwest::header::{ACCEPT, COOKIE, HeaderMap, HeaderValue};
+use reqwest::header::{ACCEPT, COOKIE, HeaderValue};
 use reqwest::{Response, StatusCode};
 use serde::de::DeserializeOwned;
 
@@ -30,6 +31,7 @@ pub(crate) const RELOGIN_HINT: &str =
 #[derive(Clone)]
 pub struct RestClient {
     http: reqwest::Client,
+    cookie: HeaderValue,
     /// Parsed base URL, e.g. `https://contoso.sharepoint.com/`. Parsed once
     /// in `build()` so `check_host` never has to reparse it, and so an
     /// invalid endpoint is rejected at construction time.
@@ -61,12 +63,8 @@ impl RestClient {
         let mut cookie_value = HeaderValue::from_str(cookie)
             .map_err(|_| CliError::Auth("stored session cookie is not a valid header".into()))?;
         cookie_value.set_sensitive(true);
-        let mut headers = HeaderMap::new();
-        headers.insert(COOKIE, cookie_value);
-        headers.insert(ACCEPT, HeaderValue::from_static(ACCEPT_NOMETADATA));
         let http = reqwest::Client::builder()
             .user_agent(format!("sharepoint-cli/{}", env!("CARGO_PKG_VERSION")))
-            .default_headers(headers)
             // Browser-session cookies must never be replayed against a
             // redirect target (e.g. a sign-in page on another origin), so
             // redirects are surfaced as errors instead of being followed.
@@ -74,6 +72,7 @@ impl RestClient {
             .build()?;
         Ok(Self {
             http,
+            cookie: cookie_value,
             endpoint: endpoint_url,
             tenant_host,
         })
@@ -157,16 +156,35 @@ impl RestClient {
 
     /// GET with retry on 429/5xx; returns the successful response.
     pub(crate) async fn get(&self, url: &str) -> Result<Response> {
+        let response = self
+            .request(url, ACCEPT_NOMETADATA, true)
+            .await
+            .map_err(|e| match e {
+                CliError::Http(message) => {
+                    CliError::Http(format!("sharepoint GET {url}: {message}"))
+                }
+                e => e,
+            })?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        let body = response.text().await.unwrap_or_default();
+        Err(map_status(status, &body))
+    }
+
+    /// Retry a GET and return its final response, including redirects. Callers
+    /// that handle sensitive URLs decide which diagnostics can be exposed.
+    async fn request(&self, url: &str, accept: &str, authenticated: bool) -> Result<Response> {
         self.check_host(url)?;
         let mut attempt = 0;
         loop {
-            let resp = self.http.get(url).send().await.map_err(|e| {
-                CliError::Http(format!("sharepoint GET {url}: {}", e.without_url()))
-            })?;
-            let status = resp.status();
-            if status.is_success() {
-                return Ok(resp);
+            let mut request = self.http.get(url).header(ACCEPT, accept);
+            if authenticated {
+                request = request.header(COOKIE, self.cookie.clone());
             }
+            let resp = request.send().await?;
+            let status = resp.status();
             let retryable = status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
             if retryable && attempt < MAX_RETRIES {
                 let wait = resp
@@ -179,8 +197,7 @@ impl RestClient {
                 attempt += 1;
                 continue;
             }
-            let body = resp.text().await.unwrap_or_default();
-            return Err(map_status(status, &body));
+            return Ok(resp);
         }
     }
 

@@ -114,6 +114,26 @@ of any of them, such as
 The path's segments are matched against the libraries of the site reached so
 far, and a segment that names no library is looked up as a subsite.
 
+With a signed-in REST profile for the link's host, `files stat` and
+`files download` also accept HTTPS sharing links with paths such as
+`/:v:/g/personal/…`, `/:w:/g/sites/…`, and `/:x:/g/sites/…`.
+Keep the query string when copying the link. The commands use the signed-in
+account's access. Sharing-link metadata can omit some site and drive details.
+
+`files download` also accepts the exact Teams transcript content URL. For
+example, using a REST profile for `contoso-my.sharepoint.com`:
+
+```sh
+sharepoint files download "$TRANSCRIPT_URL" --path -
+```
+
+Set `TRANSCRIPT_URL` to the URL provided by Teams, with a path ending in
+`/_api/v2.1/drives/<drive-id>/items/<item-id>/versions/current/media/transcripts/<transcript-id>/content`.
+Use the content URL without a query string or fragment. The signed-in account
+needs permission to download the transcript. With no
+`--path`, the download is saved as `transcript.vtt`. Use a recording's sharing
+link to download the recording itself.
+
 For a headless or staged setup, provide the tenant and public-client application
 ID explicitly and defer sign-in:
 
@@ -133,7 +153,7 @@ input error instead.
 Run `sharepoint tui` in a terminal to browse sites, libraries, folders and
 files with the active profile, backend and sign-in. It starts at the default
 site's libraries, or at the site list when no default site is set. Give it a
-reference in any form `files` accepts to start somewhere else: a site opens
+site, library or file path reference to start somewhere else: a site opens
 its libraries, a library or folder opens its contents, and a file opens its
 folder with the file selected.
 

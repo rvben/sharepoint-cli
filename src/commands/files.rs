@@ -15,7 +15,8 @@ use crate::graph::drives::{Drive, canonical_json};
 use crate::graph::sites::Site;
 use crate::graph::{children_scope, decode_cursor, encode_cursor, page_cursor, search_scope};
 use crate::output::terminal_width;
-use crate::reference::parse;
+use crate::reference::{SpecialFileRef, parse, special_file_ref};
+use crate::rest::media::MediaRequest;
 
 /// Resolved reference: everything the sub-commands need to call the backend.
 struct Resolved {
@@ -279,6 +280,19 @@ async fn ls(
 }
 
 async fn stat(rt: &Runtime, reference: &str) -> Result<()> {
+    match special_file_ref(reference)? {
+        Some(SpecialFileRef::Sharing(url)) => {
+            let shared = MediaRequest::for_sharing(rt, &url)?.shared_item().await?;
+            rt.out.print_json(&shared.stat(&url));
+            return Ok(());
+        }
+        Some(SpecialFileRef::Transcript(_)) => {
+            return Err(CliError::Input(
+                "use files download for a Teams transcript URL".into(),
+            ));
+        }
+        None => {}
+    }
     let (backend, r) = resolve(rt, reference).await?;
     let item = backend.get_item(&r.site, &r.drive, &r.path).await?;
     let v = canonical_json(&item, &r.site, &r.drive, true);
@@ -294,36 +308,37 @@ async fn download(
     output: Option<&str>,
     overwrite: bool,
 ) -> Result<()> {
-    let (backend, r) = resolve(rt, reference).await?;
-
-    // Derive the target filename when --path is not given.
-    let derived;
-    let target: &str = match output {
-        Some(o) => o,
+    let source = match special_file_ref(reference)? {
+        Some(SpecialFileRef::Sharing(url)) => {
+            DownloadSource::Shared(MediaRequest::for_sharing(rt, &url)?)
+        }
+        Some(SpecialFileRef::Transcript(url)) => {
+            DownloadSource::Transcript(MediaRequest::for_transcript(rt, &url)?)
+        }
         None => {
-            derived = r
-                .path
-                .rsplit('/')
-                .find(|s| !s.is_empty())
-                .unwrap_or("download")
-                .to_string();
-            &derived
+            let (backend, resolved) = resolve(rt, reference).await?;
+            DownloadSource::Path(backend, resolved)
         }
     };
+    let target = match output {
+        Some(target) => target.to_owned(),
+        None => source.default_filename().await?,
+    };
 
-    if target == "-" {
+    if output == Some("-") || (target == "-" && matches!(source, DownloadSource::Path(..))) {
         let mut stdout = tokio::io::stdout();
-        let bytes = backend
-            .download_to_writer(&r.site, &r.drive, &r.path, &mut stdout)
-            .await?;
+        let bytes = source.write_to(&mut stdout).await?;
         stdout.flush().await.ok();
         rt.out
             .print_message(&format!("{bytes} bytes written to stdout"));
         return Ok(());
     }
 
-    let path = std::path::Path::new(target);
-    let n = save_download(&backend, &r.site, &r.drive, &r.path, path, overwrite, None).await?;
+    let path = std::path::Path::new(&target);
+    let n = save_staged(path, overwrite, None, async |writer| {
+        source.write_to(writer).await
+    })
+    .await?;
     rt.out
         .print_message(&format!("Downloaded {n} byte(s) to {}", path.display()));
     if rt.out.json {
@@ -333,6 +348,50 @@ async fn download(
         }));
     }
     Ok(())
+}
+
+enum DownloadSource {
+    Path(Backend, Resolved),
+    Shared(MediaRequest),
+    Transcript(MediaRequest),
+}
+
+impl DownloadSource {
+    async fn default_filename(&self) -> Result<String> {
+        match self {
+            Self::Path(_, resolved) => Ok(resolved
+                .path
+                .rsplit('/')
+                .find(|s| !s.is_empty())
+                .unwrap_or("download")
+                .to_owned()),
+            Self::Transcript(_) => Ok("transcript.vtt".into()),
+            Self::Shared(request) => {
+                let name = request.shared_item().await?.item.name;
+                if matches!(name.as_str(), "" | "." | "..")
+                    || name.contains(['/', '\\', ':'])
+                    || name.chars().any(char::is_control)
+                {
+                    return Err(CliError::Protocol(
+                        "sharing link returned an unsafe file name; specify --path".into(),
+                    ));
+                }
+                Ok(name)
+            }
+        }
+    }
+
+    async fn write_to(&self, writer: &mut (impl AsyncWrite + Unpin)) -> Result<u64> {
+        match self {
+            Self::Path(backend, resolved) => {
+                backend
+                    .download_to_writer(&resolved.site, &resolved.drive, &resolved.path, writer)
+                    .await
+            }
+            Self::Shared(request) => request.shared_download(writer).await,
+            Self::Transcript(request) => request.transcript(writer).await,
+        }
+    }
 }
 
 /// Download `item_path` from `drive` into the local file `path`.
@@ -350,6 +409,20 @@ pub(crate) async fn save_download(
     path: &std::path::Path,
     overwrite: bool,
     progress: Option<Arc<AtomicU64>>,
+) -> Result<u64> {
+    save_staged(path, overwrite, progress, async |writer| {
+        backend
+            .download_to_writer(site, drive, item_path, writer)
+            .await
+    })
+    .await
+}
+
+async fn save_staged(
+    path: &std::path::Path,
+    overwrite: bool,
+    progress: Option<Arc<AtomicU64>>,
+    transfer: impl AsyncFnOnce(&mut CountingWriter<File>) -> Result<u64>,
 ) -> Result<u64> {
     let target = path.display();
     if path.exists() && !overwrite {
@@ -388,9 +461,7 @@ pub(crate) async fn save_download(
         inner: file,
         count: progress,
     };
-    let n = backend
-        .download_to_writer(site, drive, item_path, &mut writer)
-        .await?;
+    let n = transfer(&mut writer).await?;
     writer
         .inner
         .sync_all()

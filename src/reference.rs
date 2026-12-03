@@ -18,6 +18,112 @@
 
 use crate::error::{CliError, Result};
 
+pub(crate) enum SpecialFileRef {
+    Sharing(url::Url),
+    Transcript(url::Url),
+}
+
+/// Recognize links and media subresources before a path-based command can
+/// mistake them for a library. Errors never echo the input URL.
+pub(crate) fn special_file_ref(raw: &str) -> Result<Option<SpecialFileRef>> {
+    let Ok(url) = url::Url::parse(raw.trim()) else {
+        return Ok(None);
+    };
+    classify_file_url(url)
+}
+
+fn classify_file_url(url: url::Url) -> Result<Option<SpecialFileRef>> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Ok(None);
+    }
+    let path = url.path();
+    let segments: Vec<_> = path.strip_prefix('/').unwrap_or(path).split('/').collect();
+    let sharing = percent_decode(segments[0]).starts_with(':');
+    let api = segments.iter().enumerate().find_map(|(index, part)| {
+        // A deeper web may have its own transcript endpoint. An ordinary
+        // library may also contain folders named _api and v2.1.
+        let media_route = matches!(
+            &segments[index + 1..],
+            [
+                "v2.1",
+                "drives",
+                _,
+                "items",
+                _,
+                "versions",
+                _,
+                "media",
+                "transcripts",
+                ..
+            ]
+        );
+        let service_path =
+            index == 0 || (index == 2 && is_managed_path(segments[0])) || media_route;
+        (service_path && percent_decode(part).eq_ignore_ascii_case("_api")).then_some(index)
+    });
+    if !sharing && api.is_none() {
+        return Ok(None);
+    }
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return Err(CliError::Input(
+            "sharing links and transcript URLs must use HTTPS on the configured SharePoint host"
+                .into(),
+        ));
+    }
+    if sharing {
+        let kind = segments[0].as_bytes();
+        if matches!(kind, [b':', letter, b':'] if letter.is_ascii_alphabetic())
+            && matches!(segments.as_slice(), [_, "g", rest @ ..] if !rest.is_empty() && rest.iter().all(|part| !part.is_empty()))
+        {
+            let mut url = url;
+            url.set_fragment(None);
+            return Ok(Some(SpecialFileRef::Sharing(url)));
+        }
+        return Err(CliError::Input(
+            "unsupported SharePoint sharing link; use a /:type:/g/ link or a direct file URL"
+                .into(),
+        ));
+    }
+
+    let index = api.unwrap();
+    if let [
+        "_api",
+        "v2.1",
+        "drives",
+        drive,
+        "items",
+        item,
+        "versions",
+        "current",
+        "media",
+        "transcripts",
+        track,
+        "content",
+    ] = &segments[index..]
+        && [drive, item, track].into_iter().all(|id| {
+            !id.is_empty()
+                && percent_decode(id)
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.~!=".contains(&b))
+        })
+        && segments[..index].iter().all(|part| {
+            let decoded = percent_decode(part);
+            !decoded.is_empty() && !decoded.contains(['/', '\\', '%', '\0'])
+        })
+        && url.query().is_none()
+        && url.fragment().is_none()
+    {
+        return Ok(Some(SpecialFileRef::Transcript(url)));
+    }
+    Err(CliError::Input(
+        "unsupported SharePoint API URL; files download accepts the Teams transcript content URL without a query or fragment".into(),
+    ))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SiteRef {
     /// `https://contoso.sharepoint.com/sites/Marketing` or OneDrive `*-my.sharepoint.com/personal/...`
@@ -158,12 +264,26 @@ fn split_server_relative(path: &str) -> (String, Option<String>, String) {
 }
 
 fn parse_url(raw: &str) -> Result<ParsedRef> {
-    let parsed =
-        url::Url::parse(raw).map_err(|e| CliError::Input(format!("invalid URL '{raw}': {e}")))?;
+    let parsed = url::Url::parse(raw)
+        .map_err(|e| CliError::Input(format!("invalid SharePoint URL: {e}")))?;
+
+    match classify_file_url(parsed.clone())? {
+        Some(SpecialFileRef::Sharing(_)) => {
+            return Err(CliError::Input(
+                "use files stat or files download for SharePoint sharing links".into(),
+            ));
+        }
+        Some(SpecialFileRef::Transcript(_)) => {
+            return Err(CliError::Input(
+                "use files download for a Teams transcript URL".into(),
+            ));
+        }
+        None => {}
+    }
 
     let host = parsed
         .host_str()
-        .ok_or_else(|| CliError::Input(format!("URL missing host: {raw}")))?;
+        .ok_or_else(|| CliError::Input("SharePoint URL is missing a host".into()))?;
 
     if !host.ends_with(".sharepoint.com") {
         return Err(CliError::Input(format!(
@@ -208,9 +328,9 @@ fn parse_url(raw: &str) -> Result<ParsedRef> {
         return Ok(at(&id));
     }
     if !names_site_content(&path) {
-        return Err(CliError::Input(format!(
-            "URL does not look like a SharePoint site reference: {raw}"
-        )));
+        return Err(CliError::Input(
+            "URL does not look like a SharePoint site reference; use a direct SharePoint URL, Site:Library/path, :Library/path, Library/path with a default site, or spo://Site/Library/path".into(),
+        ));
     }
     // Plain path form: `https://<host>/sites/<name>/<Library>/<path>`, where
     // a view page of the library, `<Library>/Forms/<view>.aspx`, names the
@@ -256,7 +376,9 @@ pub fn parse(raw: &str, default_site_set: bool) -> Result<ParsedRef> {
     if raw.starts_with("spo://") {
         return parse_spo_uri(raw);
     }
-    if raw.starts_with("http://") || raw.starts_with("https://") {
+    if raw.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
+    }) {
         return parse_url(raw);
     }
 
