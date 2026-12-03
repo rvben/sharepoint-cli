@@ -290,9 +290,7 @@ fn map_status(status: StatusCode, body: &str) -> CliError {
     }
     if status == StatusCode::FORBIDDEN {
         let detail = extract_error_message(body).unwrap_or_else(|| "Access denied".into());
-        return CliError::Forbidden(format!(
-            "SharePoint 403 ({detail}). Check this account's access to the resource and applicable policies."
-        ));
+        return permission_denied(&detail);
     }
     let primary = extract_error_message(body).unwrap_or_else(|| status.to_string());
     match status {
@@ -306,6 +304,12 @@ fn map_status(status: StatusCode, body: &str) -> CliError {
             message: primary,
         },
     }
+}
+
+fn permission_denied(detail: &str) -> CliError {
+    CliError::Forbidden(format!(
+        "SharePoint 403 ({detail}). Check this account's access to the resource and applicable policies."
+    ))
 }
 
 /// Escape a server-relative path for `…ByServerRelativePath(decodedurl='…')`:

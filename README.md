@@ -134,6 +134,22 @@ needs permission to download the transcript. With no
 `--path`, the download is saved as `transcript.vtt`. Use a recording's sharing
 link to download the recording itself.
 
+For a 403 from a sharing-link or transcript request, stderr includes a
+recognized SharePoint error code and a request ID when the response provides
+them. Keep the UTC time and request ID so your SharePoint administrator can
+investigate the denial. If access differs between the CLI and the browser,
+compare an owned recording and a shared recording using the same account.
+Check both the sharing link and the transcript for each recording.
+
+For a manual export, open the meeting recap in Teams and use the Transcript
+download option when it is available.
+[Teams transcript download instructions](https://support.microsoft.com/en-us/teams/meetings/start-stop-and-download-live-transcripts-in-microsoft-teams-meetings)
+
+For automation, the Graph endpoint takes Graph meeting and transcript IDs and
+requires transcript permissions such as the delegated scope
+`OnlineMeetingTranscript.Read.All`.
+[Microsoft Graph transcript API](https://learn.microsoft.com/en-us/graph/api/calltranscript-get?view=graph-rest-1.0)
+
 For a headless or staged setup, provide the tenant and public-client application
 ID explicitly and defer sign-in:
 

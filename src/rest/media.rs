@@ -1,13 +1,18 @@
 //! SharePoint sharing links and Teams recording transcript content.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use reqwest::{Response, StatusCode, header::LOCATION};
+use std::time::Duration;
+
+use reqwest::{
+    Response, StatusCode,
+    header::{HeaderMap, LOCATION},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncWrite;
 use url::Url;
 
-use super::{ACCEPT_NOMETADATA, RestClient, map_status};
+use super::{ACCEPT_NOMETADATA, RestClient, map_status, permission_denied};
 use crate::cli::Runtime;
 use crate::config::BackendKind;
 use crate::error::{CliError, Result};
@@ -56,7 +61,8 @@ impl MediaRequest {
             self.client
                 .request(&self.url, ACCEPT_NOMETADATA, true)
                 .await?,
-        )?;
+        )
+        .await?;
         response.json().await.map_err(|_| {
             CliError::Protocol("SharePoint did not return valid sharing-link item metadata".into())
         })
@@ -93,16 +99,16 @@ impl MediaRequest {
                     .await?;
             }
         }
-        super::download::stream(success(response)?, writer, false).await
+        super::download::stream(success(response).await?, writer, false).await
     }
 
     pub(crate) async fn transcript(&self, writer: &mut (impl AsyncWrite + Unpin)) -> Result<u64> {
-        let response = success(self.client.request(&self.url, "text/vtt", true).await?)?;
+        let response = success(self.client.request(&self.url, "text/vtt", true).await?).await?;
         super::download::stream(response, writer, true).await
     }
 }
 
-fn success(response: Response) -> Result<Response> {
+async fn success(mut response: Response) -> Result<Response> {
     let status = response.status();
     if status == StatusCode::OK {
         Ok(response)
@@ -115,9 +121,64 @@ fn success(response: Response) -> Result<Response> {
             "SharePoint redirected the link request (HTTP {}); check the REST sign-in and link access",
             status.as_u16()
         )))
+    } else if status == StatusCode::FORBIDDEN {
+        let request_id = correlation_id(response.headers()).map(str::to_owned);
+        let code = tokio::time::timeout(Duration::from_secs(2), denial_code(&mut response))
+            .await
+            .ok()
+            .flatten();
+        let mut detail = match code {
+            Some(code) => format!("service code {code}"),
+            None => "Access denied".into(),
+        };
+        if let Some(request_id) = request_id {
+            detail.push_str(", request ID ");
+            detail.push_str(&request_id);
+        }
+        Err(permission_denied(&detail))
     } else {
-        // SharePoint can echo a sharing URL, token or redirect in its error.
         Err(map_status(status, ""))
+    }
+}
+
+fn correlation_id(headers: &HeaderMap) -> Option<&str> {
+    ["sprequestguid", "request-id"]
+        .into_iter()
+        .find_map(|name| {
+            let values = headers.get_all(name);
+            let mut values = values.iter();
+            let id = values.next()?.to_str().ok()?;
+            let valid = id.len() == 36
+                && id.bytes().enumerate().all(|(i, byte)| match i {
+                    8 | 13 | 18 | 23 => byte == b'-',
+                    _ => byte.is_ascii_hexdigit(),
+                });
+            (valid && values.next().is_none()).then_some(id)
+        })
+}
+
+async fn denial_code(response: &mut Response) -> Option<&'static str> {
+    const MAX_ERROR_BYTES: usize = 16 * 1024;
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_ERROR_BYTES as u64)
+    {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > MAX_ERROR_BYTES - body.len() {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let body: Value = serde_json::from_slice(&body).ok()?;
+    let error = body.get("error").or_else(|| body.get("odata.error"))?;
+    // Error messages can echo credentials or opaque links. Emit only known codes.
+    match error.get("code")?.as_str()? {
+        "accessDenied" => Some("accessDenied"),
+        "notAllowed" => Some("notAllowed"),
+        _ => None,
     }
 }
 

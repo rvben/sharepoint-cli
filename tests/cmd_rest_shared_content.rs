@@ -12,6 +12,7 @@ const LINK: &str =
     "https://contoso-my.sharepoint.com/:v:/g/personal/example/opaque-secret?e=example";
 const TRANSCRIPT_PATH: &str = "/personal/example/_api/v2.1/drives/b!drive/items/item/versions/current/media/transcripts/track/content";
 const WEBVTT: &str = "WEBVTT\r\n\r\n00:00:00.000 --> 00:00:01.000\r\nHello\r\n";
+const REQUEST_ID: &str = "01234567-89ab-cdef-0123-456789abcdef";
 
 fn command(server: &MockServer, cache: &std::path::Path) -> Command {
     let mut cmd = support::isolated_command(cache);
@@ -206,17 +207,29 @@ async fn access_denied_has_no_payload_or_partial_file_and_redacts_a_reflected_li
         .expect(2)
         .mount(&server)
         .await;
-    for route in [
-        item_path(LINK),
-        format!("{}/content", item_path(LINK)),
-        TRANSCRIPT_PATH.into(),
+    for (route, envelope, code, id_header) in [
+        (item_path(LINK), "error", "accessDenied", "SPRequestGuid"),
+        (
+            format!("{}/content", item_path(LINK)),
+            "odata.error",
+            "accessDenied",
+            "SPRequestGuid",
+        ),
+        (TRANSCRIPT_PATH.into(), "error", "notAllowed", "request-id"),
     ] {
         Mock::given(method("GET"))
             .and(path(route))
             .and(header("cookie", COOKIE))
-            .respond_with(ResponseTemplate::new(403).set_body_json(json!({
-                "error": { "message": format!("{LINK} {}", item_path(LINK)) }
-            })))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .insert_header(id_header, REQUEST_ID)
+                    .set_body_json(json!({
+                        (envelope): {
+                            "code": code,
+                            "message": format!("{LINK} {} {COOKIE}", item_path(LINK))
+                        }
+                    })),
+            )
             .expect(1)
             .mount(&server)
             .await;
@@ -233,16 +246,22 @@ async fn access_denied_has_no_payload_or_partial_file_and_redacts_a_reflected_li
     assert_verified();
     let output = dir.path().join("new/meeting.vtt");
     let reference = format!("https://{HOST}{TRANSCRIPT_PATH}");
-    for args in [
-        vec!["files", "stat", LINK],
-        vec!["files", "download", LINK, "--path", "-"],
-        vec![
-            "files",
-            "download",
-            &reference,
-            "--path",
-            output.to_str().unwrap(),
-        ],
+    for (args, code) in [
+        (vec!["files", "stat", LINK], "accessDenied"),
+        (
+            vec!["files", "download", LINK, "--path", "-"],
+            "accessDenied",
+        ),
+        (
+            vec![
+                "files",
+                "download",
+                &reference,
+                "--path",
+                output.to_str().unwrap(),
+            ],
+            "notAllowed",
+        ),
     ] {
         command(&server, dir.path())
             .args(args)
@@ -252,8 +271,11 @@ async fn access_denied_has_no_payload_or_partial_file_and_redacts_a_reflected_li
             .stderr(
                 predicate::str::contains(r#""kind":"permission_denied""#)
                     .and(predicate::str::contains("403"))
+                    .and(predicate::str::contains(format!("service code {code}")))
+                    .and(predicate::str::contains(format!("request ID {REQUEST_ID}")))
                     .and(predicate::str::contains("Check this account's access"))
                     .and(predicate::str::contains("auth login").not())
+                    .and(predicate::str::contains(COOKIE).not())
                     .and(predicate::str::contains("opaque-secret").not())
                     .and(predicate::str::contains(item_path(LINK)).not()),
             );
@@ -261,6 +283,66 @@ async fn access_denied_has_no_payload_or_partial_file_and_redacts_a_reflected_li
     assert!(!output.parent().unwrap().exists());
     assert_verified();
     assert_eq!(server.received_requests().await.unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn unrecognized_error_details_are_omitted_and_large_bodies_keep_the_request_id() {
+    use predicates::prelude::*;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(item_path(LINK)))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("SPRequestGuid", "invalid-header-secret")
+                .insert_header("request-id", "invalid-request-secret")
+                .set_body_json(json!({"error": {"code": "unrecognizedSecret"}})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(TRANSCRIPT_PATH))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("SPRequestGuid", "invalid-header-secret")
+                .insert_header("request-id", REQUEST_ID)
+                .set_body_json(json!({
+                    "error": {"code": "notAllowed", "message": "large".repeat(20_000)}
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    command(&server, dir.path())
+        .args(["files", "stat", LINK])
+        .assert()
+        .code(3)
+        .stdout("")
+        .stderr(
+            predicate::str::contains("SharePoint 403 (Access denied)")
+                .and(predicate::str::contains("unrecognizedSecret").not())
+                .and(predicate::str::contains("invalid-header-secret").not())
+                .and(predicate::str::contains("invalid-request-secret").not()),
+        );
+    command(&server, dir.path())
+        .args([
+            "files",
+            "download",
+            &format!("https://{HOST}{TRANSCRIPT_PATH}"),
+            "--path",
+            "-",
+        ])
+        .assert()
+        .code(3)
+        .stdout("")
+        .stderr(
+            predicate::str::contains("SharePoint 403")
+                .and(predicate::str::contains(format!("request ID {REQUEST_ID}")))
+                .and(predicate::str::contains("invalid-header-secret").not())
+                .and(predicate::str::contains("notAllowed").not()),
+        );
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }
 
 #[tokio::test]
