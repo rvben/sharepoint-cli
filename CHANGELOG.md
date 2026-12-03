@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.1.8](https://github.com/rvben/sharepoint-cli/compare/v0.1.7...v0.1.8) - 2026-12-03
+
+### Added
+
+- **files**: support SharePoint sharing links and Teams transcripts ([8b5492e](https://github.com/rvben/sharepoint-cli/commit/8b5492e3ef57babf3a548ed667d2620c0a525178))
+
 ## [0.1.7](https://github.com/rvben/sharepoint-cli/compare/v0.1.6...v0.1.7) - 2026-12-03
 
 ### Fixed
