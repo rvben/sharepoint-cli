@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.1.7](https://github.com/rvben/sharepoint-cli/compare/v0.1.6...v0.1.7) - 2026-12-03
+
+### Fixed
+
+- **files**: tell a replaced directory from a download's own on Windows ([c8c74d8](https://github.com/rvben/sharepoint-cli/commit/c8c74d8a5a3d3dfdeff73434433a0251ee0914b5))
+- **nix**: build the macOS package without ps in its check phase ([da9638f](https://github.com/rvben/sharepoint-cli/commit/da9638f1614bd8e1f00da2f2b424fc498f1100a5))
+- **reference**: reach libraries on subsites and the tenant root site by URL ([40dbe22](https://github.com/rvben/sharepoint-cli/commit/40dbe22ed9a430faa4c1fe3d2fce5d67b9e95d4c))
+
 ## [0.1.6](https://github.com/rvben/sharepoint-cli/compare/v0.1.5...v0.1.6) - 2026-12-02
 
 ### Added
