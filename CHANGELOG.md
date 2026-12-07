@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.1.9](https://github.com/rvben/sharepoint-cli/compare/v0.1.8...v0.1.9) - 2026-12-07
+
+### Fixed
+
+- **rest**: retry sharing-link and transcript requests with an app token ([00a1ed2](https://github.com/rvben/sharepoint-cli/commit/00a1ed2abecbe263f1f8f7fe21a46c2471e80ed1))
+- **rest**: report redacted link access diagnostics ([7213b54](https://github.com/rvben/sharepoint-cli/commit/7213b54ae4aadbe3e4d1bc18159cce9c51185f2b))
+- **auth**: distinguish permission denials from expired sessions ([cccb5cb](https://github.com/rvben/sharepoint-cli/commit/cccb5cbcc92641d3de7600f77a3e41baae9b6739))
+
 ## [0.1.8](https://github.com/rvben/sharepoint-cli/compare/v0.1.7...v0.1.8) - 2026-12-03
 
 ### Added
