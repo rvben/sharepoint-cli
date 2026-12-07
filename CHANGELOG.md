@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.1.10](https://github.com/rvben/sharepoint-cli/compare/v0.1.9...v0.1.10) - 2026-12-07
+
+### Added
+
+- **files**: download Teams transcripts as JSON with speaker names ([2f1e5e8](https://github.com/rvben/sharepoint-cli/commit/2f1e5e8ef3d52a5f9ab4ebbac97cf86fb35c673c))
+
+### Fixed
+
+- **deps**: update serde_json to 1.0.157 ([8a9ebe0](https://github.com/rvben/sharepoint-cli/commit/8a9ebe02ccab503469dde9b4e88a1aae704c20f2))
+
 ## [0.1.9](https://github.com/rvben/sharepoint-cli/compare/v0.1.8...v0.1.9) - 2026-12-07
 
 ### Fixed
