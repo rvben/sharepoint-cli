@@ -95,3 +95,32 @@ fn verify_webvtt(prefix: &[u8]) -> Result<()> {
         ))
     }
 }
+
+/// Write a body that is one JSON object, unchanged. The whole body is checked
+/// first, so nothing reaches the writer when it is anything else.
+pub(super) async fn json_document(
+    response: Response,
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> Result<u64> {
+    let body = response
+        .bytes()
+        .await
+        .map_err(|e| CliError::Http(format!("download stream: {}", e.without_url())))?;
+    let text = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&body);
+    let object = text.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{')
+        && serde_json::from_slice::<serde::de::IgnoredAny>(text).is_ok();
+    if !object {
+        return Err(CliError::Protocol(
+            "SharePoint did not return a JSON transcript document".into(),
+        ));
+    }
+    writer
+        .write_all(&body)
+        .await
+        .map_err(|e| CliError::Other(format!("write download: {e}")))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| CliError::Other(format!("flush download: {e}")))?;
+    Ok(body.len() as u64)
+}

@@ -322,7 +322,8 @@ pub fn run(command_filter: Option<&str>) -> crate::error::Result<()> {
                         "args": [
                             {"name": "REF", "type": "string", "required": true, "description": "File reference, SharePoint sharing link, or Teams transcript content URL. Sharing and transcript URLs require a REST profile for the link's host."},
                             {"name": "--path", "type": "path", "required": false, "description": "Destination path. Use `-` to write to stdout."},
-                            {"name": "--overwrite", "type": "boolean", "required": false, "default": false, "description": "Overwrite the file if it already exists."}
+                            {"name": "--overwrite", "type": "boolean", "required": false, "default": false, "description": "Overwrite the file if it already exists."},
+                            {"name": "--format", "type": "string", "required": false, "enum": ["vtt", "json"], "default": "vtt", "description": "Form of a Teams transcript: `vtt` is WebVTT without speaker names; `json` is the stored document, whose `entries` carry `speakerDisplayName`, `text`, `startOffset` and `endOffset`. A usage error for any other REF."}
                         ],
                         "output_fields": [
                             {"name": "path", "type": "string"},

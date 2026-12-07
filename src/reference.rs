@@ -120,7 +120,7 @@ fn classify_file_url(url: url::Url) -> Result<Option<SpecialFileRef>> {
         return Ok(Some(SpecialFileRef::Transcript(url)));
     }
     Err(CliError::Input(
-        "unsupported SharePoint API URL; files download accepts the Teams transcript content URL without a query or fragment".into(),
+        "unsupported SharePoint API URL; files download accepts the Teams transcript content URL without a query or fragment (--format json selects the JSON form)".into(),
     ))
 }
 

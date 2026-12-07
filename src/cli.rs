@@ -256,6 +256,9 @@ pub enum FilesCmd {
         path: Option<String>,
         #[arg(long)]
         overwrite: bool,
+        /// Transcript form to request, for a Teams transcript content URL: `vtt` (default), or `json`, which adds speaker names.
+        #[arg(long, value_enum, value_name = "FORMAT")]
+        format: Option<TranscriptFormat>,
     },
     /// Search a library or folder, including subfolders (by query and/or shell glob).
     Find {
@@ -361,4 +364,14 @@ fn positive_limit(value: &str) -> std::result::Result<usize, String> {
         .ok()
         .filter(|n| *n > 0)
         .ok_or_else(|| "limit must be a positive integer".to_owned())
+}
+
+/// The forms SharePoint serves a Teams transcript in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum TranscriptFormat {
+    /// WebVTT cues, without speaker names.
+    Vtt,
+    /// The stored JSON document: entries with speaker names and offsets, and
+    /// join and leave events.
+    Json,
 }

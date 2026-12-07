@@ -134,6 +134,15 @@ needs permission to download the transcript. With no
 `--path`, the download is saved as `transcript.vtt`. Use a recording's sharing
 link to download the recording itself.
 
+The WebVTT form has no speaker names. `--format json` downloads the stored
+JSON document instead, unchanged: its `entries` carry `speakerDisplayName`,
+`text`, `startOffset` and `endOffset`. With no `--path` it is saved as
+`transcript.json`.
+
+```sh
+sharepoint files download "$TRANSCRIPT_URL" --format json --path -
+```
+
 Some tenants refuse these requests from a browser session alone. When the
 session is refused, the CLI asks the site for an app token for the signed-in
 account and repeats the request with it. A recording marked view-only can be

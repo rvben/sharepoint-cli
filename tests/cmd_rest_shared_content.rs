@@ -795,3 +795,182 @@ async fn a_denial_that_survives_the_app_token_names_what_blocked_it() {
                 .and(predicate::str::contains("app token").not()),
         );
 }
+
+// Whitespace and key order differ from what a serializer would write, so an
+// identical copy proves the body was passed through.
+const TRANSCRIPT_JSON: &str = "{ \"events\":[],\r\n  \"entries\": [ {\"speakerDisplayName\":\"Alex Example\",\"text\":\"Hello\",\"startOffset\":\"00:00:00.0000000\"} ] }\n";
+
+#[tokio::test]
+async fn transcript_json_asks_for_the_json_form_and_writes_the_document_unchanged() {
+    use wiremock::matchers::{query_param, query_param_is_missing};
+    let server = MockServer::start().await;
+    let reference = format!("https://{HOST}{TRANSCRIPT_PATH}");
+    Mock::given(method("GET"))
+        .and(path(TRANSCRIPT_PATH))
+        .and(query_param("format", "json"))
+        .and(header("cookie", COOKIE))
+        .and(header("accept", "application/json"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(TRANSCRIPT_JSON, "application/json"))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(TRANSCRIPT_PATH))
+        .and(query_param_is_missing("format"))
+        .and(header("accept", "text/vtt"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(WEBVTT, "text/vtt"))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    command(&server, dir.path())
+        .args([
+            "files", "download", &reference, "--format", "json", "--path", "-",
+        ])
+        .assert()
+        .success()
+        .stdout(TRANSCRIPT_JSON);
+    command(&server, dir.path())
+        .current_dir(dir.path())
+        .args(["files", "download", &reference, "--format", "json"])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read(dir.path().join("transcript.json")).unwrap(),
+        TRANSCRIPT_JSON.as_bytes()
+    );
+    for explicit in [&["--format", "vtt"][..], &[]] {
+        command(&server, dir.path())
+            .args(["files", "download", &reference, "--path", "-"])
+            .args(explicit)
+            .assert()
+            .success()
+            .stdout(WEBVTT);
+    }
+}
+
+#[tokio::test]
+async fn transcript_json_follows_its_stream_redirect_without_credentials() {
+    let stream = TRANSCRIPT_PATH.replace("/track/content", "/track/streamContent");
+    let server = app_only_server("/personal/example", &[TRANSCRIPT_PATH]).await;
+    Mock::given(method("GET"))
+        .and(path(TRANSCRIPT_PATH))
+        .and(wiremock::matchers::query_param("format", "json"))
+        .and(with_token())
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{stream}?tempauth=signed")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(stream))
+        .and(wiremock::matchers::query_param("tempauth", "signed"))
+        .and(header("accept", "application/json"))
+        .and(|request: &wiremock::Request| {
+            !request.headers.contains_key("cookie")
+                && !request.headers.contains_key("authorization")
+        })
+        .respond_with(ResponseTemplate::new(200).set_body_raw(TRANSCRIPT_JSON, "application/json"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    command(&server, dir.path())
+        .args([
+            "files",
+            "download",
+            &format!("https://{HOST}{TRANSCRIPT_PATH}"),
+            "--format",
+            "json",
+            "--path",
+            "-",
+        ])
+        .assert()
+        .success()
+        .stdout(TRANSCRIPT_JSON);
+}
+
+#[tokio::test]
+async fn transcript_json_rejects_other_bodies_before_stdout_or_overwriting_files() {
+    use predicates::prelude::*;
+    let reference = format!("https://{HOST}{TRANSCRIPT_PATH}");
+    for body in [
+        "<html>sign in</html>",
+        // Valid up to the point where the connection would have been cut.
+        "{\"entries\":[{\"text\":\"Hello\"}",
+        "{\"entries\":[]} trailing",
+        "[]",
+        "",
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(TRANSCRIPT_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        command(&server, dir.path())
+            .args([
+                "files", "download", &reference, "--format", "json", "--path", "-",
+            ])
+            .assert()
+            .code(5)
+            .stdout("")
+            .stderr(predicate::str::contains(
+                "did not return a JSON transcript document",
+            ));
+        let target = dir.path().join("saved.json");
+        std::fs::write(&target, b"existing").unwrap();
+        command(&server, dir.path())
+            .args([
+                "files",
+                "download",
+                &reference,
+                "--format",
+                "json",
+                "--overwrite",
+                "--path",
+            ])
+            .arg(&target)
+            .assert()
+            .code(5);
+        assert_eq!(std::fs::read(&target).unwrap(), b"existing", "{body}");
+    }
+}
+
+#[tokio::test]
+async fn format_is_refused_for_anything_but_a_transcript_before_http() {
+    use predicates::prelude::*;
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    for reference in [LINK, "Marketing:Shared Documents/report.docx"] {
+        command(&server, dir.path())
+            .args([
+                "files", "download", reference, "--format", "json", "--path", "-",
+            ])
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(
+                predicate::str::contains("--format applies only to a Teams transcript")
+                    .and(predicate::str::contains("opaque-secret").not()),
+            );
+    }
+    // The form is an option: a query on the URL stays refused, with a pointer.
+    command(&server, dir.path())
+        .args([
+            "files",
+            "download",
+            &format!("https://{HOST}{TRANSCRIPT_PATH}?format=json"),
+            "--path",
+            "-",
+        ])
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr(predicate::str::contains("--format json"));
+    assert!(server.received_requests().await.unwrap().is_empty());
+}

@@ -14,7 +14,7 @@ use tokio::sync::OnceCell;
 use url::Url;
 
 use super::{ACCEPT_NOMETADATA, Credentials, RestClient, forbidden, map_status};
-use crate::cli::Runtime;
+use crate::cli::{Runtime, TranscriptFormat};
 use crate::config::BackendKind;
 use crate::error::{CliError, Result};
 use crate::graph::drives::{DriveItem, item_json, known_full_path};
@@ -171,8 +171,18 @@ impl MediaRequest {
         super::download::stream(success(response, note).await?, writer, false).await
     }
 
-    pub(crate) async fn transcript(&self, writer: &mut (impl AsyncWrite + Unpin)) -> Result<u64> {
-        let mut response = self.get(&self.url, "text/vtt").await?;
+    pub(crate) async fn transcript(
+        &self,
+        format: TranscriptFormat,
+        writer: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<u64> {
+        // SharePoint serves the JSON form only when both the query and the
+        // Accept header ask for it.
+        let (url, accept) = match format {
+            TranscriptFormat::Vtt => (self.url.clone(), "text/vtt"),
+            TranscriptFormat::Json => (format!("{}?format=json", self.url), "application/json"),
+        };
+        let mut response = self.get(&url, accept).await?;
         if response.status() == StatusCode::FOUND {
             let location = response
                 .headers()
@@ -195,12 +205,15 @@ impl MediaRequest {
                 // allow only this one hop.
                 response = self
                     .client
-                    .request(target.as_str(), "text/vtt", Credentials::None)
+                    .request(target.as_str(), accept, Credentials::None)
                     .await?;
             }
         }
         let response = success(response, self.denial_note()).await?;
-        super::download::stream(response, writer, true).await
+        match format {
+            TranscriptFormat::Vtt => super::download::stream(response, writer, true).await,
+            TranscriptFormat::Json => super::download::json_document(response, writer).await,
+        }
     }
 }
 

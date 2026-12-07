@@ -9,7 +9,7 @@ use tokio::fs::File;
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 
 use crate::backend::Backend;
-use crate::cli::{FilesCmd, Runtime};
+use crate::cli::{FilesCmd, Runtime, TranscriptFormat};
 use crate::error::{CliError, Result};
 use crate::graph::drives::{Drive, canonical_json};
 use crate::graph::sites::Site;
@@ -93,7 +93,8 @@ pub async fn run(rt: &Runtime, cmd: FilesCmd) -> Result<()> {
             reference,
             path,
             overwrite,
-        } => download(rt, &reference, path.as_deref(), overwrite).await,
+            format,
+        } => download(rt, &reference, path.as_deref(), overwrite, format).await,
 
         FilesCmd::Find {
             reference,
@@ -307,14 +308,22 @@ async fn download(
     reference: &str,
     output: Option<&str>,
     overwrite: bool,
+    format: Option<TranscriptFormat>,
 ) -> Result<()> {
-    let source = match special_file_ref(reference)? {
+    let special = special_file_ref(reference)?;
+    if format.is_some() && !matches!(special, Some(SpecialFileRef::Transcript(_))) {
+        return Err(CliError::Input(
+            "--format applies only to a Teams transcript content URL".into(),
+        ));
+    }
+    let source = match special {
         Some(SpecialFileRef::Sharing(url)) => {
             DownloadSource::Shared(MediaRequest::for_sharing(rt, &url)?)
         }
-        Some(SpecialFileRef::Transcript(url)) => {
-            DownloadSource::Transcript(MediaRequest::for_transcript(rt, &url)?)
-        }
+        Some(SpecialFileRef::Transcript(url)) => DownloadSource::Transcript(
+            MediaRequest::for_transcript(rt, &url)?,
+            format.unwrap_or(TranscriptFormat::Vtt),
+        ),
         None => {
             let (backend, resolved) = resolve(rt, reference).await?;
             DownloadSource::Path(backend, resolved)
@@ -353,7 +362,7 @@ async fn download(
 enum DownloadSource {
     Path(Backend, Resolved),
     Shared(MediaRequest),
-    Transcript(MediaRequest),
+    Transcript(MediaRequest, TranscriptFormat),
 }
 
 impl DownloadSource {
@@ -365,7 +374,8 @@ impl DownloadSource {
                 .find(|s| !s.is_empty())
                 .unwrap_or("download")
                 .to_owned()),
-            Self::Transcript(_) => Ok("transcript.vtt".into()),
+            Self::Transcript(_, TranscriptFormat::Vtt) => Ok("transcript.vtt".into()),
+            Self::Transcript(_, TranscriptFormat::Json) => Ok("transcript.json".into()),
             Self::Shared(request) => {
                 let name = request.shared_item().await?.item.name;
                 if matches!(name.as_str(), "" | "." | "..")
@@ -389,7 +399,7 @@ impl DownloadSource {
                     .await
             }
             Self::Shared(request) => request.shared_download(writer).await,
-            Self::Transcript(request) => request.transcript(writer).await,
+            Self::Transcript(request, format) => request.transcript(*format, writer).await,
         }
     }
 }
