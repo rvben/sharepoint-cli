@@ -225,7 +225,7 @@ fn is_view_page_name(forms: &str, page: &str) -> bool {
 /// tenant's root site. The first segment after the site is taken as the library: it can
 /// also be a subsite, which only the service can tell, so the lookup that
 /// resolves the reference walks down from here (`Backend::locate`).
-fn is_managed_path(segment: &str) -> bool {
+pub(crate) fn is_managed_path(segment: &str) -> bool {
     ["sites", "personal", "teams"]
         .iter()
         .any(|managed| segment.eq_ignore_ascii_case(managed))

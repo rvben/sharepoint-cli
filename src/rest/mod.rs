@@ -11,7 +11,7 @@ pub mod sites;
 
 use std::time::Duration;
 
-use reqwest::header::{ACCEPT, COOKIE, HeaderValue};
+use reqwest::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HeaderValue};
 use reqwest::{Response, StatusCode};
 use serde::de::DeserializeOwned;
 
@@ -19,14 +19,25 @@ use crate::config::ResolvedConfig;
 use crate::error::{CliError, Result};
 use crate::util::parse_retry_after;
 
-// Unlike the Graph client — which retries idempotent requests (GET/HEAD) on
-// 5xx but only retries 429 for other methods — the REST client only ever
-// issues GET requests, so every request is safe to retry: it honors
+// The Graph client retries idempotent requests (GET/HEAD) on 5xx but only
+// retries 429 for other methods. The REST client only issues GET requests and the two POSTs that mint an app token, none of which change
+// anything in SharePoint, so every request is safe to retry: it honors
 // `Retry-After` on both 429 and 5xx responses.
 const MAX_RETRIES: u32 = 3;
 const ACCEPT_NOMETADATA: &str = "application/json;odata=nometadata";
 pub(crate) const RELOGIN_HINT: &str =
     "; the browser session may have expired — run `sharepoint auth login`";
+
+/// What a GET carries to prove who is asking.
+#[derive(Clone, Copy)]
+enum Credentials<'a> {
+    /// Nothing: the URL is preauthenticated.
+    None,
+    /// The browser-session cookies.
+    Session,
+    /// The cookies and an app token from `RestClient::app_token`.
+    App(&'a str),
+}
 
 #[derive(Clone)]
 pub struct RestClient {
@@ -157,7 +168,7 @@ impl RestClient {
     /// GET with retry on 429/5xx; returns the successful response.
     pub(crate) async fn get(&self, url: &str) -> Result<Response> {
         let response = self
-            .request(url, ACCEPT_NOMETADATA, true)
+            .request(url, ACCEPT_NOMETADATA, Credentials::Session)
             .await
             .map_err(|e| match e {
                 CliError::Http(message) => {
@@ -173,17 +184,99 @@ impl RestClient {
         Err(map_status(status, &body))
     }
 
+    /// Bearer token that SharePoint issues to the signed-in browser session
+    /// for the web at `web_url`. Tenants that only accept calls from an app
+    /// refuse some media endpoints without it. Errors carry no response
+    /// detail, since the caller falls back to the cookie-only answer.
+    pub(crate) async fn app_token(&self, web_url: &str) -> Result<String> {
+        let digest = self
+            .token_post(&format!("{web_url}/_api/contextinfo"), None, None)
+            .await?;
+        let digest = digest["FormDigestValue"]
+            .as_str()
+            .ok_or_else(|| CliError::Protocol("SharePoint returned no form digest".into()))?;
+        let body = serde_json::json!({
+            "resource": self.public_url(""),
+            "tokenType": "SPO",
+        })
+        .to_string();
+        let token = self
+            .token_post(
+                &format!("{web_url}/_api/SP.OAuth.Token/Acquire()"),
+                Some(digest),
+                Some(body),
+            )
+            .await?;
+        token["access_token"]
+            .as_str()
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| CliError::Protocol("SharePoint returned no access token".into()))
+    }
+
+    async fn token_post(
+        &self,
+        url: &str,
+        digest: Option<&str>,
+        body: Option<String>,
+    ) -> Result<serde_json::Value> {
+        const JSON: &str = "application/json;odata.metadata=minimal";
+        self.check_host(url)?;
+        let response = self
+            .send(|| {
+                let mut request = self
+                    .http
+                    .post(url)
+                    .header(ACCEPT, JSON)
+                    .header("Odata-Version", "4.0")
+                    .header(COOKIE, self.cookie.clone());
+                if let Some(digest) = digest {
+                    request = request.header("X-RequestDigest", digest);
+                }
+                match &body {
+                    Some(body) => request.header(CONTENT_TYPE, JSON).body(body.clone()),
+                    None => request.header(CONTENT_LENGTH, 0),
+                }
+            })
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(map_status(status, ""));
+        }
+        response
+            .json()
+            .await
+            .map_err(|_| CliError::Protocol("SharePoint returned invalid token JSON".into()))
+    }
+
     /// Retry a GET and return its final response, including redirects. Callers
     /// that handle sensitive URLs decide which diagnostics can be exposed.
-    async fn request(&self, url: &str, accept: &str, authenticated: bool) -> Result<Response> {
+    async fn request(
+        &self,
+        url: &str,
+        accept: &str,
+        credentials: Credentials<'_>,
+    ) -> Result<Response> {
         self.check_host(url)?;
+        self.send(|| {
+            let request = self.http.get(url).header(ACCEPT, accept);
+            match credentials {
+                Credentials::None => request,
+                Credentials::Session => request.header(COOKIE, self.cookie.clone()),
+                Credentials::App(token) => request
+                    .header(COOKIE, self.cookie.clone())
+                    .bearer_auth(token),
+            }
+        })
+        .await
+    }
+
+    /// Send the request `build` produces, again after each 429 or 5xx, up to
+    /// `MAX_RETRIES` times.
+    async fn send(&self, build: impl Fn() -> reqwest::RequestBuilder) -> Result<Response> {
         let mut attempt = 0;
         loop {
-            let mut request = self.http.get(url).header(ACCEPT, accept);
-            if authenticated {
-                request = request.header(COOKIE, self.cookie.clone());
-            }
-            let resp = request.send().await?;
+            let resp = build().send().await?;
             let status = resp.status();
             let retryable = status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
             if retryable && attempt < MAX_RETRIES {
@@ -307,8 +400,13 @@ fn map_status(status: StatusCode, body: &str) -> CliError {
 }
 
 fn permission_denied(detail: &str) -> CliError {
+    forbidden(detail, "")
+}
+
+/// A 403 with `note`, a sentence led by a space, between the detail and the advice.
+fn forbidden(detail: &str, note: &str) -> CliError {
     CliError::Forbidden(format!(
-        "SharePoint 403 ({detail}). Check this account's access to the resource and applicable policies."
+        "SharePoint 403 ({detail}).{note} Check this account's access to the resource and applicable policies."
     ))
 }
 

@@ -273,6 +273,7 @@ async fn access_denied_has_no_payload_or_partial_file_and_redacts_a_reflected_li
                     .and(predicate::str::contains("403"))
                     .and(predicate::str::contains(format!("service code {code}")))
                     .and(predicate::str::contains(format!("request ID {REQUEST_ID}")))
+                    .and(predicate::str::contains("No app token could be obtained"))
                     .and(predicate::str::contains("Check this account's access"))
                     .and(predicate::str::contains("auth login").not())
                     .and(predicate::str::contains(COOKIE).not())
@@ -282,7 +283,8 @@ async fn access_denied_has_no_payload_or_partial_file_and_redacts_a_reflected_li
     }
     assert!(!output.parent().unwrap().exists());
     assert_verified();
-    assert_eq!(server.received_requests().await.unwrap().len(), 5);
+    // Each refused request is followed by one attempt to get an app token.
+    assert_eq!(server.received_requests().await.unwrap().len(), 8);
 }
 
 #[tokio::test]
@@ -342,7 +344,8 @@ async fn unrecognized_error_details_are_omitted_and_large_bodies_keep_the_reques
                 .and(predicate::str::contains("invalid-header-secret").not())
                 .and(predicate::str::contains("notAllowed").not()),
         );
-    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    // Each refused request is followed by one attempt to get an app token.
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
 }
 
 #[tokio::test]
@@ -492,4 +495,303 @@ async fn sharing_download_does_not_use_a_path_from_the_remote_filename() {
         .code(5)
         .stderr(predicate::str::contains("specify --path"));
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+/// A tenant that refuses the cookie session on media routes: `routes` answer
+/// 403 unless the request carries the app token that `web` issues.
+async fn app_only_server(web: &str, routes: &[&str]) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!("{web}/_api/contextinfo")))
+        .and(header("cookie", COOKIE))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "FormDigestValue": "digest" })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("{web}/_api/SP.OAuth.Token/Acquire()")))
+        .and(header("cookie", COOKIE))
+        .and(header("x-requestdigest", "digest"))
+        .and(wiremock::matchers::body_json(json!({
+            "resource": format!("https://{HOST}"),
+            "tokenType": "SPO"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "access_token": "tok" })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    for route in routes {
+        Mock::given(method("GET"))
+            .and(path(*route))
+            .and(|request: &wiremock::Request| !request.headers.contains_key("authorization"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+                "error": { "code": "accessDenied" }
+            })))
+            .expect(0..=1)
+            .mount(&server)
+            .await;
+    }
+    server
+}
+
+fn with_token() -> impl wiremock::Match {
+    |request: &wiremock::Request| {
+        let sent = |name: &str| request.headers.get(name).and_then(|v| v.to_str().ok());
+        sent("cookie") == Some(COOKIE) && sent("authorization") == Some("Bearer tok")
+    }
+}
+
+#[tokio::test]
+async fn a_refused_session_gets_one_app_token_for_the_whole_download() {
+    let item = item_path(LINK);
+    let content = format!("{item}/content");
+    let server = app_only_server("/personal/example", &[&item, &content]).await;
+    Mock::given(method("GET"))
+        .and(path(item.clone()))
+        .and(with_token())
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "item", "name": "Meeting recording.mp4", "size": 6, "file": {}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(content))
+        .and(with_token())
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"record".to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    command(&server, dir.path())
+        .current_dir(dir.path())
+        .args(["files", "download", LINK])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read(dir.path().join("Meeting recording.mp4")).unwrap(),
+        b"record"
+    );
+    // Refused item, two token requests, then item and content with the token.
+    assert_eq!(server.received_requests().await.unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn a_root_site_link_asks_the_root_web_for_the_app_token() {
+    let link = "https://contoso-my.sharepoint.com/:v:/g/opaque-secret";
+    let item = item_path(link);
+    let server = app_only_server("", &[&item]).await;
+    Mock::given(method("GET"))
+        .and(path(item))
+        .and(with_token())
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "item", "name": "Meeting recording.mp4", "size": 6, "file": {}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    command(&server, dir.path())
+        .args(["files", "stat", link])
+        .assert()
+        .success();
+}
+
+#[tokio::test]
+async fn transcript_follows_its_stream_redirect_without_credentials() {
+    // The site name contains "/content", which is also the route's last segment.
+    let content = TRANSCRIPT_PATH.replace("/personal/example", "/sites/content-hub");
+    let stream = format!(
+        "{}/streamContent",
+        content.strip_suffix("/content").unwrap()
+    );
+    let server = app_only_server("/sites/content-hub", &[&content]).await;
+    Mock::given(method("GET"))
+        .and(path(content.clone()))
+        .and(with_token())
+        .and(header("accept", "text/vtt"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{stream}?tempauth=signed")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(stream))
+        .and(wiremock::matchers::query_param("tempauth", "signed"))
+        .and(|request: &wiremock::Request| {
+            !request.headers.contains_key("cookie")
+                && !request.headers.contains_key("authorization")
+        })
+        .respond_with(ResponseTemplate::new(200).set_body_raw(WEBVTT, "text/vtt"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    command(&server, dir.path())
+        .args([
+            "files",
+            "download",
+            &format!("https://{HOST}{content}"),
+            "--path",
+            "-",
+        ])
+        .assert()
+        .success()
+        .stdout(WEBVTT);
+}
+
+#[tokio::test]
+async fn transcript_refuses_a_redirect_to_anything_but_its_own_stream() {
+    use predicates::prelude::*;
+    let other_track = TRANSCRIPT_PATH.replace("/track/content", "/other/streamContent");
+    let own_stream = TRANSCRIPT_PATH.replace("/track/content", "/track/streamContent");
+    for location in [
+        format!("{other_track}?tempauth=redirect-secret"),
+        format!("{own_stream}?other=redirect-secret"),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(TRANSCRIPT_PATH))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", location))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        command(&server, dir.path())
+            .args([
+                "files",
+                "download",
+                &format!("https://{HOST}{TRANSCRIPT_PATH}"),
+                "--path",
+                "-",
+            ])
+            .assert()
+            .code(3)
+            .stdout("")
+            .stderr(
+                predicate::str::contains("redirected")
+                    .and(predicate::str::contains("redirect-secret").not()),
+            );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn token_requests_and_requests_with_the_token_retry_a_transient_503() {
+    let item = item_path(LINK);
+    let server = MockServer::start().await;
+    let busy_once = |verb: &'static str, route: String| {
+        Mock::given(method(verb))
+            .and(path(route))
+            .and(|request: &wiremock::Request| {
+                request.method.as_str() == "POST" || request.headers.contains_key("authorization")
+            })
+            .respond_with(ResponseTemplate::new(503).insert_header("retry-after", "0"))
+            .up_to_n_times(1)
+            .expect(1)
+            .with_priority(1)
+    };
+    busy_once("POST", "/personal/example/_api/contextinfo".into())
+        .mount(&server)
+        .await;
+    busy_once(
+        "POST",
+        "/personal/example/_api/SP.OAuth.Token/Acquire()".into(),
+    )
+    .mount(&server)
+    .await;
+    busy_once("GET", item.clone()).mount(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/personal/example/_api/contextinfo"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "FormDigestValue": "digest" })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/personal/example/_api/SP.OAuth.Token/Acquire()"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "access_token": "tok" })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(item.clone()))
+        .and(with_token())
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "item", "name": "Meeting recording.mp4", "size": 6, "file": {}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(item))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(1)
+        .with_priority(9)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    command(&server, dir.path())
+        .args(["files", "stat", LINK])
+        .assert()
+        .success();
+}
+
+#[tokio::test]
+async fn a_denial_that_survives_the_app_token_names_what_blocked_it() {
+    use predicates::prelude::*;
+    let item = item_path(LINK);
+    let content = format!("{item}/content");
+    let denied =
+        || ResponseTemplate::new(403).set_body_json(json!({ "error": { "code": "accessDenied" } }));
+    // The item is refused with the token too.
+    let server = app_only_server("/personal/example", &[&item]).await;
+    Mock::given(method("GET"))
+        .and(path(item.clone()))
+        .and(with_token())
+        .respond_with(denied())
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    command(&server, dir.path())
+        .args(["files", "stat", LINK])
+        .assert()
+        .code(3)
+        .stderr(
+            predicate::str::contains("service code accessDenied")
+                .and(predicate::str::contains("app token").not())
+                .and(predicate::str::contains("view-only").not()),
+        );
+
+    // The content redirects to storage, which refuses the download.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(content))
+        .respond_with(ResponseTemplate::new(302).insert_header(
+            "location",
+            "/personal/example/_layouts/15/download.aspx?tempauth=signed",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/personal/example/_layouts/15/download.aspx"))
+        .respond_with(denied())
+        .expect(1)
+        .mount(&server)
+        .await;
+    command(&server, dir.path())
+        .args(["files", "download", LINK, "--path", "-"])
+        .assert()
+        .code(3)
+        .stdout("")
+        .stderr(
+            predicate::str::contains("service code accessDenied")
+                .and(predicate::str::contains("may be view-only"))
+                .and(predicate::str::contains("app token").not()),
+        );
 }

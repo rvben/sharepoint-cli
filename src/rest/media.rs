@@ -10,17 +10,27 @@ use reqwest::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncWrite;
+use tokio::sync::OnceCell;
 use url::Url;
 
-use super::{ACCEPT_NOMETADATA, RestClient, map_status, permission_denied};
+use super::{ACCEPT_NOMETADATA, Credentials, RestClient, forbidden, map_status};
 use crate::cli::Runtime;
 use crate::config::BackendKind;
 use crate::error::{CliError, Result};
 use crate::graph::drives::{DriveItem, item_json, known_full_path};
 
+const NO_APP_TOKEN: &str =
+    " No app token could be obtained from the site, which some tenants require for this request.";
+const DOWNLOAD_BLOCKED: &str = " The file may be view-only, which blocks downloading it.";
+
 pub(crate) struct MediaRequest {
     client: RestClient,
     url: String,
+    /// The web that holds the item; it issues the app token.
+    web: String,
+    /// The app token, requested once SharePoint refuses the cookie session.
+    /// `None` inside the cell records that none could be obtained.
+    token: OnceCell<Option<String>>,
 }
 
 impl MediaRequest {
@@ -29,14 +39,29 @@ impl MediaRequest {
             "/_api/v2.0/shares/u!{}/driveItem",
             URL_SAFE_NO_PAD.encode(reference.as_str())
         );
-        Self::new(rt, reference, &path)
+        // A `/:type:/g/` link names its site right after the prefix, unless
+        // the item lives in the root site.
+        let segments: Vec<_> = reference.path().split('/').skip(3).collect();
+        let web = match segments.as_slice() {
+            [managed, name, _, ..] if crate::reference::is_managed_path(managed) => {
+                format!("/{managed}/{name}")
+            }
+            _ => String::new(),
+        };
+        Self::new(rt, reference, &path, &web)
     }
 
     pub(crate) fn for_transcript(rt: &Runtime, reference: &Url) -> Result<Self> {
-        Self::new(rt, reference, reference.path())
+        let path = reference.path();
+        // ASCII lowercasing keeps byte offsets, so the index fits `path`.
+        let web = path
+            .to_ascii_lowercase()
+            .rfind("/_api/")
+            .map_or("", |end| &path[..end]);
+        Self::new(rt, reference, path, web)
     }
 
-    fn new(rt: &Runtime, reference: &Url, path: &str) -> Result<Self> {
+    fn new(rt: &Runtime, reference: &Url, path: &str, web: &str) -> Result<Self> {
         if rt.cfg.backend != BackendKind::Rest {
             return Err(CliError::Input(
                 "sharing links and Teams transcript URLs require a SharePoint REST profile".into(),
@@ -53,16 +78,57 @@ impl MediaRequest {
         }
         let client = RestClient::from_config(&rt.cfg, &rt.session_path)?;
         let url = client.root_api(path);
-        Ok(Self { client, url })
+        let web = client.root_api(web);
+        Ok(Self {
+            client,
+            url,
+            web,
+            token: OnceCell::new(),
+        })
+    }
+
+    /// GET with the session cookies. When SharePoint answers 403, ask the web
+    /// for an app token and repeat the request with it; every later request
+    /// sends the token from the start. Without a token the 403 stands.
+    async fn get(&self, url: &str, accept: &str) -> Result<Response> {
+        if let Some(Some(token)) = self.token.get() {
+            return self
+                .client
+                .request(url, accept, Credentials::App(token))
+                .await;
+        }
+        let response = self
+            .client
+            .request(url, accept, Credentials::Session)
+            .await?;
+        if response.status() != StatusCode::FORBIDDEN {
+            return Ok(response);
+        }
+        let token = self
+            .token
+            .get_or_init(|| async { self.client.app_token(&self.web).await.ok() })
+            .await;
+        match token {
+            Some(token) => {
+                self.client
+                    .request(url, accept, Credentials::App(token))
+                    .await
+            }
+            None => Ok(response),
+        }
+    }
+
+    /// What to add to a 403 on a request sent through `get`.
+    fn denial_note(&self) -> &'static str {
+        match self.token.get() {
+            Some(None) => NO_APP_TOKEN,
+            _ => "",
+        }
     }
 
     pub(crate) async fn shared_item(&self) -> Result<SharedItem> {
-        let response = success(
-            self.client
-                .request(&self.url, ACCEPT_NOMETADATA, true)
-                .await?,
-        )
-        .await?;
+        let response = self.get(&self.url, ACCEPT_NOMETADATA).await?;
+        let response = success(response, self.denial_note()).await?;
         response.json().await.map_err(|_| {
             CliError::Protocol("SharePoint did not return valid sharing-link item metadata".into())
         })
@@ -73,10 +139,8 @@ impl MediaRequest {
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<u64> {
         let url = format!("{}/content", self.url);
-        let mut response = self
-            .client
-            .request(&url, "application/octet-stream", true)
-            .await?;
+        let mut response = self.get(&url, "application/octet-stream").await?;
+        let mut note = self.denial_note();
         if response.status() == StatusCode::FOUND {
             let location = response
                 .headers()
@@ -95,20 +159,54 @@ impl MediaRequest {
                 // Send no session cookies and allow only this one download hop.
                 response = self
                     .client
-                    .request(target.as_str(), "application/octet-stream", false)
+                    .request(
+                        target.as_str(),
+                        "application/octet-stream",
+                        Credentials::None,
+                    )
                     .await?;
+                note = DOWNLOAD_BLOCKED;
             }
         }
-        super::download::stream(success(response).await?, writer, false).await
+        super::download::stream(success(response, note).await?, writer, false).await
     }
 
     pub(crate) async fn transcript(&self, writer: &mut (impl AsyncWrite + Unpin)) -> Result<u64> {
-        let response = success(self.client.request(&self.url, "text/vtt", true).await?).await?;
+        let mut response = self.get(&self.url, "text/vtt").await?;
+        if response.status() == StatusCode::FOUND {
+            let location = response
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok());
+            let stream = response
+                .url()
+                .path()
+                .strip_suffix("/content")
+                .map(|track| format!("{track}/streamContent"));
+            if let Some(target) = location.and_then(|v| response.url().join(v).ok())
+                && target.origin() == self.client.endpoint.origin()
+                && target.username().is_empty()
+                && target.password().is_none()
+                && Some(target.path()) == stream.as_deref()
+                && target.query_pairs().any(|(key, _)| key == "tempauth")
+            {
+                // The content endpoint can answer with a preauthenticated URL
+                // for the same transcript's stream. Send no credentials and
+                // allow only this one hop.
+                response = self
+                    .client
+                    .request(target.as_str(), "text/vtt", Credentials::None)
+                    .await?;
+            }
+        }
+        let response = success(response, self.denial_note()).await?;
         super::download::stream(response, writer, true).await
     }
 }
 
-async fn success(mut response: Response) -> Result<Response> {
+/// Pass a complete 200 through; turn anything else into an error. `note`
+/// follows the detail of a 403.
+async fn success(mut response: Response, note: &str) -> Result<Response> {
     let status = response.status();
     if status == StatusCode::OK {
         Ok(response)
@@ -135,7 +233,7 @@ async fn success(mut response: Response) -> Result<Response> {
             detail.push_str(", request ID ");
             detail.push_str(&request_id);
         }
-        Err(permission_denied(&detail))
+        Err(forbidden(&detail, note))
     } else {
         Err(map_status(status, ""))
     }

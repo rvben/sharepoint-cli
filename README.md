@@ -134,9 +134,15 @@ needs permission to download the transcript. With no
 `--path`, the download is saved as `transcript.vtt`. Use a recording's sharing
 link to download the recording itself.
 
+Some tenants refuse these requests from a browser session alone. When the
+session is refused, the CLI asks the site for an app token for the signed-in
+account and repeats the request with it. A recording marked view-only can be
+read by `files stat` but not downloaded.
+
 For a 403 from a sharing-link or transcript request, stderr includes a
 recognized SharePoint error code and a request ID when the response provides
-them. Keep the UTC time and request ID so your SharePoint administrator can
+them, and says when no app token could be obtained or the download itself was
+refused. Keep the UTC time and request ID so your SharePoint administrator can
 investigate the denial. If access differs between the CLI and the browser,
 compare an owned recording and a shared recording using the same account.
 Check both the sharing link and the transcript for each recording.
