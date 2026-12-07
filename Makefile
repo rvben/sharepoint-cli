@@ -1,4 +1,4 @@
-.PHONY: build release test test-e2e test-simulator simulator lint fmt fmt-check check clean install release-patch release-minor release-major
+.PHONY: build release test test-e2e test-simulator simulator lint fmt fmt-check audit check clean install release-patch release-minor release-major
 
 build:
 	cargo build
@@ -35,6 +35,11 @@ fmt-check:
 	cargo fmt -- --check
 
 check: fmt-check lint test
+
+# Fails on a RustSec advisory against a locked dependency. Needs cargo-audit
+# and network access for the advisory database, so it is not part of `check`.
+audit:
+	cargo audit
 
 clean:
 	cargo clean
