@@ -1,5 +1,8 @@
 .PHONY: build release test test-e2e test-simulator simulator lint fmt fmt-check audit check clean install release-patch release-minor release-major \
-	nix-fmt-check nix-eval nix-shell-smoke nix-check
+	nix-fmt-check nix-eval nix-shell-smoke nix-check msrv
+
+# Minimum supported Rust version, read from Cargo.toml.
+MSRV := $(shell sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
 
 build:
 	cargo build
@@ -71,3 +74,6 @@ release-minor:
 
 release-major:
 	vership bump major
+
+msrv:
+	cargo +$(MSRV) check --locked --all-targets
